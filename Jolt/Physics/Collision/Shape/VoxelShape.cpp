@@ -204,6 +204,9 @@ static mutex				sStepBreakMutex;
 static std::vector<const void *>	sStepBodyKeys;
 static std::vector<uint>			sStepBodyVals;
 static uint32				sStepBodyMask = 0;
+// 快速路径基线：上次 sSetStepBodies 收到的摊平表指针与条数（joltc 快照缓存复用时命中）
+static const VoxelStepBody *sLastEntryData = nullptr;
+static uint					sLastEntryCount = 0;
 
 static inline uint64 sStepBodyHash(const void *inLeaf)
 {
@@ -388,27 +391,51 @@ bool VoxelShape::sTryBreakBodyPair(uint32 inBodyID1, uint32 inBodyID2)
 void VoxelShape::sSetStepBodies(const VoxelStepBody *inBodies, uint inCount,
                                 const VoxelStepBreakConfig &inConfig)
 {
-	sStepBodies.clear();
-	if (inBodies != nullptr && inCount > 0)
-		sStepBodies.assign(inBodies, inBodies + inCount);
 	sStepBreakCfg = inConfig;
 
-	uint32 slots = 64;
-	while (slots < uint32(inCount) * 2u && slots < (1u << 20))
-		slots <<= 1;
-	sStepBodyKeys.assign(slots, nullptr);
-	sStepBodyVals.assign(slots, 0);
-	sStepBodyMask = slots - 1;
-	for (uint i = 0; i < sStepBodies.size(); ++i)
+	// ★ 快速路径（2026-11-14）：调用方（joltc 的快照缓存）传来同一块摊平表时，
+	//   叶子集合与顺序都没变 ⇒ 哈希表沿用，只把刷过速度的最新值拷进来
+	//   （1.5 万条 ≈ 1MB memcpy，远便宜于「清零 3 万槽 + 重建插表」）。
+	if (inBodies != nullptr && inCount > 0
+		&& inBodies == sLastEntryData && inCount == sLastEntryCount)
 	{
-		const void *leaf = sStepBodies[i].mLeaf;
-		if (leaf == nullptr) continue;
-		uint32 k = uint32(sStepBodyHash(leaf)) & sStepBodyMask;
-		while (sStepBodyKeys[k] != nullptr)
-			k = (k + 1) & sStepBodyMask;
-		sStepBodyKeys[k] = leaf;
-		sStepBodyVals[k] = i;
+		sStepBodies.assign(inBodies, inBodies + inCount);
 	}
+	else
+	{
+		sStepBodies.clear();
+		if (inBodies != nullptr && inCount > 0)
+			sStepBodies.assign(inBodies, inBodies + inCount);
+
+		uint32 slots = 64;
+		while (slots < uint32(inCount) * 2u && slots < (1u << 20))
+			slots <<= 1;
+		sStepBodyKeys.assign(slots, nullptr);
+		sStepBodyVals.assign(slots, 0);
+		sStepBodyMask = slots - 1;
+		for (uint i = 0; i < sStepBodies.size(); ++i)
+		{
+			const void *leaf = sStepBodies[i].mLeaf;
+			if (leaf == nullptr) continue;
+			uint32 k = uint32(sStepBodyHash(leaf)) & sStepBodyMask;
+			while (sStepBodyKeys[k] != nullptr)
+				k = (k + 1) & sStepBodyMask;
+			sStepBodyKeys[k] = leaf;
+			sStepBodyVals[k] = i;
+		}
+		sLastEntryData = inBodies;
+		sLastEntryCount = inCount;
+	}
+	sStepBreakEnabled = inConfig.mEnabled != 0
+	                 && inConfig.mForceFullNarrow == 0
+	                 && !sStepBodies.empty();
+	lock_guard<mutex> lock(sStepBreakMutex);
+	sStepBreakRecords.clear();
+}
+
+void VoxelShape::sSetStepBreakCfgOnly(const VoxelStepBreakConfig &inConfig)
+{
+	sStepBreakCfg = inConfig;
 	sStepBreakEnabled = inConfig.mEnabled != 0
 	                 && inConfig.mForceFullNarrow == 0
 	                 && !sStepBodies.empty();
@@ -422,6 +449,8 @@ void VoxelShape::sClearStepBodies()
 	sStepBodyKeys.clear();
 	sStepBodyVals.clear();
 	sStepBodyMask = 0;
+	sLastEntryData = nullptr;	// 摊平表作废 ⇒ 下次 sSetStepBodies 必重建哈希
+	sLastEntryCount = 0;
 	sStepBreakEnabled = false;
 	lock_guard<mutex> lock(sStepBreakMutex);
 	sStepBreakRecords.clear();
@@ -6043,9 +6072,9 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 			//   v_p = v + ω×(p − COM)；静态体没有 MotionProperties ⇒ 留 0。
 			//   ★ 必须用形心、不能用单个 leaf 点：ω×(Δp) 在 ω=10 rad/s、Δp=1 m 时差 10 m/s。
 			//     每个 leaf pair 覆盖写一次，最后一条覆盖写到的就是最终形心。
-			for (int side = 0; side < 2; ++side)
+			for (int sd = 0; sd < 2; ++sd)	// 原名 side 遮蔽外层 GridSide side[2]（/WX 的 C4456）
 			{
-				const Body *pb = static_cast<const Body *>(side == 0? small->mBody : large->mBody);
+				const Body *pb = static_cast<const Body *>(sd == 0? small->mBody : large->mBody);
 				if (pb == nullptr || !pb->IsRigidBody()) continue;
 				const MotionProperties *mp = pb->GetMotionProperties();
 				if (mp == nullptr) continue;
@@ -6053,7 +6082,7 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 				if (acc.sPointW > 0.0f)
 					rp = acc.sPoint - Vec3(pb->GetCenterOfMassPosition());
 				const Vec3 vp = mp->GetLinearVelocity() + mp->GetAngularVelocity().Cross(rp);
-				float *out = side == 0? acc.sVelP1 : acc.sVelP2;
+				float *out = sd == 0? acc.sVelP1 : acc.sVelP2;
 				out[0] = vp.GetX(); out[1] = vp.GetY(); out[2] = vp.GetZ();
 			}
 		}

@@ -699,6 +699,9 @@ public:
 	/// 窄相位里按叶子指针 O(1) 查；调用后本步的提前判破才启用。
 	static void				sSetStepBodies(const VoxelStepBody *inBodies, uint inCount,
 	                                       const VoxelStepBreakConfig &inConfig);
+	/// ★ 步首零变更路径：本步 body 快照与上一步逐位相同（joltc 检测过）⇒ 表原样沿用，
+	///   只刷判破 config + 清破环记录（不动摊平表 / 不碰哈希表 / 零拷贝）。
+	static void				sSetStepBreakCfgOnly(const VoxelStepBreakConfig &inConfig);
 	/// 清掉快照并禁用提前判破（旧 dll 的 BeginStep / 单测走这里，行为与旧版逐字一致）。
 	static void				sClearStepBodies();
 	/// 步后读回本步的破记录（C# Flush 开头调，把破帧补成 PairEvent）。返回条数。
