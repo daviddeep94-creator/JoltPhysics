@@ -107,6 +107,9 @@ struct StepPairRecord
 	uint32_t *		mCells1 = nullptr;
 	uint32_t *		mCells2 = nullptr;
 	uint			mCap = 0;						// 上面两块缓冲的容量（格数）
+	// ★ 2026-12-01：同 bodyID 对的下一条记录（读侧 O(matches) 链，见 sStepPairClaim）。
+	//   claim 时每次新建都重写，无跨步状态。0xFFFFFFFF = 链尾。
+	uint			mNextSamePair = 0xFFFFFFFFu;
 };
 
 /// 追加一颗格号到记录（超过 sMaxCellsPerSide 就丢：上层还有扩散补洞形）。
@@ -754,9 +757,112 @@ static inline bool sDedupFirstHit(uint inGen, uint32_t inCell)
 /// 查重 / 占位一条形状对记录（调用方 = 窄相位入口，拿到的指针之后单写者使用）。
 /// 同一对重复进来（理论上一步只跑一次，查询路径除外）⇒ 继续累加同一份。
 /// 表满 ⇒ 返回 nullptr：这一对不记账（读侧拿到 0 ⇒ 判不了破坏 ⇒ 正常求解，安全兜底）。
+///
+// ★★★ 2026-12-01（②排查）：两张 O(1) 索引，消掉"每对一查就全表线性扫"的平方级 ——
+//   旧 claim 每次线性扫全账本找 (shape1, shape2)；塌楼一步几千个 leaf-pair × 平均 N/2 次
+//   比较，全在窄相位热路径里。两张表都是**开放寻址 + 代数戳**（槽里代数 != 当前代数 = 空槽，
+//   sBeginStepPairs 只换代数、不清表，照抄 sDedupGen 的免清表模式）：
+//     · sClaimIdx*：指针对（无序化后 lo/hi 各存一份，比较是精确匹配，无哈希假阳性）
+//       → 记录下标。claim 查重 + 新建插入。
+//     · sClaimChain*：bodyID 对（32bit×2 可无碰撞打包成 64bit）→ 同对记录链的链头。
+//       claim 时两侧叶子都能在快照里查到 bodyID 才插入（查不到的记录旧快路径本来也跳过，
+//       语义一致）；读侧（sGetStepPairDataAggregated 快路径）沿 mNextSamePair 只走本对记录。
+static constexpr uint sClaimIdxSlots = 16384;			// 4× 记录上限（4096），负载 ≤ 25%
+static_assert((sClaimIdxSlots & (sClaimIdxSlots - 1)) == 0, "slots must be power of two");
+static uint64	sClaimIdxLo[sClaimIdxSlots];
+static uint64	sClaimIdxHi[sClaimIdxSlots];
+static uint32	sClaimIdxVal[sClaimIdxSlots];
+static uint32	sClaimIdxGen[sClaimIdxSlots];
+static uint32	sClaimIdxGenCur = 1;					// 从 1 起：0 表示"从未写过"
+
+static uint64	sClaimChainKey[sClaimIdxSlots];			// (loBodyID << 32) | hiBodyID
+static uint32	sClaimChainHead[sClaimIdxSlots];
+static uint32	sClaimChainGen[sClaimIdxSlots];
+static uint32	sClaimChainGenCur = 1;
+
+static inline uint32 sClaimHash(uint64 inLo, uint64 inHi)
+{
+	return uint32((sStepBodyHash(reinterpret_cast<const void *>(inLo))
+		^ (sStepBodyHash(reinterpret_cast<const void *>(inHi)) * 0x9E3779B97F4A7C15ULL))
+		& (sClaimIdxSlots - 1));
+}
+
+// 在指针对索引里查记录下标；找不到返回 0xFFFFFFFF（调用方随后新建并插入）。
+static inline uint32 sClaimIdxFind(const void *inShape1, const void *inShape2)
+{
+	uint64 lo = uint64(reinterpret_cast<uintptr_t>(inShape1));
+	uint64 hi = uint64(reinterpret_cast<uintptr_t>(inShape2));
+	if (lo > hi)
+		std::swap(lo, hi);
+	uint32 i = sClaimHash(lo, hi);
+	for (;;)
+	{
+		if (sClaimIdxGen[i] != sClaimIdxGenCur)
+			return 0xFFFFFFFFu;							// 空槽 ⇒ 不存在
+		if (sClaimIdxLo[i] == lo && sClaimIdxHi[i] == hi)
+			return sClaimIdxVal[i];
+		i = (i + 1) & (sClaimIdxSlots - 1);
+	}
+}
+
+// 新建记录后登记两张索引（同一把 sStepPairMutex 内调用）。两侧叶子都在快照里时顺带建链。
+static inline void sClaimIdxInsert(StepPairRecord &inRecord, uint32 inIndex, const void *inShape1, const void *inShape2)
+{
+	uint64 lo = uint64(reinterpret_cast<uintptr_t>(inShape1));
+	uint64 hi = uint64(reinterpret_cast<uintptr_t>(inShape2));
+	if (lo > hi)
+		std::swap(lo, hi);
+	uint32 i = sClaimHash(lo, hi);
+	for (;;)
+	{
+		if (sClaimIdxGen[i] != sClaimIdxGenCur)
+		{
+			sClaimIdxGen[i] = sClaimIdxGenCur;
+			sClaimIdxLo[i] = lo;
+			sClaimIdxHi[i] = hi;
+			sClaimIdxVal[i] = inIndex;
+			break;
+		}
+		i = (i + 1) & (sClaimIdxSlots - 1);
+	}
+	// bodyID 对链（key 是 64 位精确打包 ⇒ 命中即同对，无假阳性）。
+	const VoxelStepBody *b1 = sStepBodyLookup(inShape1);
+	const VoxelStepBody *b2 = sStepBodyLookup(inShape2);
+	if (b1 == nullptr || b2 == nullptr)
+		return;											// 非体素侧叶子：快路径本来也跳过这种记录
+	// ★ 探测起点也必须用无序化后的 (lo, hi)：hash 不是对称函数，插入/查询两侧各算各的
+	//   就会探到不同的链（对拍第 3 遍"对调窄相位方向"抓的）。
+	const uint32 bidLo = std::min(b1->mBodyID, b2->mBodyID);
+	const uint32 bidHi = std::max(b1->mBodyID, b2->mBodyID);
+	const uint64 key = (uint64(bidLo) << 32) | uint64(bidHi);
+	i = sClaimHash(uint64(bidLo), uint64(bidHi));
+	for (;;)
+	{
+		if (sClaimChainGen[i] != sClaimChainGenCur)
+		{
+			sClaimChainGen[i] = sClaimChainGenCur;
+			sClaimChainKey[i] = key;
+			sClaimChainHead[i] = inIndex;
+			inRecord.mNextSamePair = 0xFFFFFFFFu;		// 链头
+			break;
+		}
+		if (sClaimChainKey[i] == key)
+		{
+			inRecord.mNextSamePair = sClaimChainHead[i];
+			sClaimChainHead[i] = inIndex;				// 头插
+			break;
+		}
+		i = (i + 1) & (sClaimIdxSlots - 1);
+	}
+}
+
 static StepPairRecord *sStepPairClaim(const void *inShape1, const void *inShape2)
 {
 	lock_guard<mutex> lock(sStepPairMutex);
+	// ★ O(1) 查重（旧实现 = 全表线性扫，塌楼一步几千 leaf-pair × 平均 N/2 比较）
+	const uint32 hit = sClaimIdxFind(inShape1, inShape2);
+	if (hit != 0xFFFFFFFFu)
+		return &sStepPairRecords[hit];
 	for (uint i = 0; i < sStepPairRecordCount; ++i)
 	{
 		StepPairRecord &r = sStepPairRecords[i];
@@ -771,6 +877,7 @@ static StepPairRecord *sStepPairClaim(const void *inShape1, const void *inShape2
 	r.mShape2 = inShape2;
 	r.mStrength1 = r.mStrength2 = 0.0f;
 	r.mCount1 = r.mCount2 = 0;
+	sClaimIdxInsert(r, sStepPairRecordCount - 1, inShape1, inShape2);
 	// 格号缓冲：容量自适应 —— 只在容量变了时重分配（这里在锁内 ⇒ 独占）；记录跨步复用 ⇒ 稳态零分配。
 	// ★ 两侧都是体素形状时，重叠窗口被**较小一方**的格盒框死（遍历 = 窗口内的实心格 × 窗口 ±1 格的
 	//   候选格）⇒ 每侧格数上界 = (较小方三轴各 +2) 的乘积。按这个上界分配，别按全局 MaxCellsPerSide：
@@ -841,6 +948,11 @@ void VoxelShape::sBeginStepPairs()
 
 	lock_guard<mutex> lock(sStepPairMutex);
 	sStepPairRecordCount = 0;
+	// ★ 两张 O(1) 索引换代数 = 全表作废（免清表，见 sStepPairClaim 的注释）
+	if (++sClaimIdxGenCur == 0)
+		sClaimIdxGenCur = 1;
+	if (++sClaimChainGenCur == 0)
+		sClaimChainGenCur = 1;
 	sInvalidateBreakBatch();	// 账本按步清零 ⇒ 批量读缓存跟着作废
 
 	// ★ 每步清空「整对 body 跨子 shape 累加器」，避免上一帧的强度残留在这一帧误判。
@@ -975,6 +1087,46 @@ static inline uint32_t sLeafIndexLookup(const void *inKey)
 	return 0;
 }
 
+// ★② 2026-12-01：快路径与 bodyID 兜底扫描共用的逐条聚合（A=wall 侧 / B=punch 侧）。
+//   语义与旧快路径逐字一致：Σ承压累加、格号/叶子下标按容量截断拷贝。
+static inline void sAggOneRecord(const StepPairRecord &inRecord, bool inSide1,
+                                 const VoxelStepBody *inB1, const VoxelStepBody *inB2,
+                                 float &ioStrength, uint32_t *outCells, uint inCapacity, uint16_t *outLeafIdx, uint &ioCopied,
+                                 float &ioStrength2, uint32_t *outCells2, uint inCapacity2, uint16_t *outLeafIdx2, uint &ioCopied2)
+{
+	float s1 = inSide1 ? inRecord.mStrength1 : inRecord.mStrength2;
+	uint count1 = inSide1 ? inRecord.mCount1 : inRecord.mCount2;
+	const uint32_t *cells1 = inSide1 ? inRecord.mCells1 : inRecord.mCells2;
+	const uint16_t leaf1_idx = outLeafIdx != nullptr ? (inSide1 ? inB1->mLeafIndex : inB2->mLeafIndex) : uint16_t(0);
+	ioStrength += s1;
+	if (outCells != nullptr && inCapacity > 0)
+	{
+		if (count1 > inCapacity - ioCopied)
+			count1 = inCapacity - ioCopied;
+		memcpy(outCells + ioCopied, cells1, count1 * sizeof(uint32_t));
+		if (outLeafIdx != nullptr)
+			for (uint c = 0; c < count1; ++c)
+				outLeafIdx[ioCopied + c] = leaf1_idx;
+		ioCopied += count1;
+	}
+
+	float s2 = inSide1 ? inRecord.mStrength2 : inRecord.mStrength1;
+	uint count2 = inSide1 ? inRecord.mCount2 : inRecord.mCount1;
+	const uint32_t *cells2 = inSide1 ? inRecord.mCells2 : inRecord.mCells1;
+	const uint16_t leaf2_idx = outLeafIdx2 != nullptr ? (inSide1 ? inB2->mLeafIndex : inB1->mLeafIndex) : uint16_t(0);
+	ioStrength2 += s2;
+	if (outCells2 != nullptr && inCapacity2 > 0)
+	{
+		if (count2 > inCapacity2 - ioCopied2)
+			count2 = inCapacity2 - ioCopied2;
+		memcpy(outCells2 + ioCopied2, cells2, count2 * sizeof(uint32_t));
+		if (outLeafIdx2 != nullptr)
+			for (uint c = 0; c < count2; ++c)
+				outLeafIdx2[ioCopied2 + c] = leaf2_idx;
+		ioCopied2 += count2;
+	}
+}
+
 uint VoxelShape::sGetStepPairDataAggregated(const void *inWallRoot, const void *inPunchRoot,
                                             float *outStrength, uint32_t *outCells, uint inCapacity, uint16_t *outLeafIdx,
                                             float *outStrength2, uint32_t *outCells2, uint inCapacity2, uint16_t *outLeafIdx2,
@@ -1001,48 +1153,59 @@ uint VoxelShape::sGetStepPairDataAggregated(const void *inWallRoot, const void *
 		lock_guard<mutex> lock(sStepPairMutex);
 		float strength = 0.0f, strength2 = 0.0f;
 		uint copied = 0, copied2 = 0;
-		for (uint i = 0; i < sStepPairRecordCount; ++i)
+		// ★② 2026-12-01：bodyID 对 → 记录链 O(1) 定位，只走**本对**的记录
+		//   （旧快路径每对调用线性扫全账本 = O(对数 × 账本)，塌楼几百对 × 4096 条）。
+		//   链在 claim 时建（sClaimIdxInsert）；key 是 64 位精确打包 ⇒ 链内记录全部同对，
+		//   bodyID 双验只是廉价的防御。bodyID 缺失（单测旧口径）才退回全账本扫描。
+		uint32 idx = 0xFFFFFFFFu;
+		if (inWallBodyID != 0 && inPunchBodyID != 0)
 		{
-			const StepPairRecord &r = sStepPairRecords[i];
+			// ★ 探测起点用无序化后的 (lo, hi)——与 sClaimIdxInsert 同口径（见那里的注释）
+			const uint32 bidLo = std::min(inWallBodyID, inPunchBodyID);
+			const uint32 bidHi = std::max(inWallBodyID, inPunchBodyID);
+			const uint64 key = (uint64(bidLo) << 32) | uint64(bidHi);
+			uint32 i = sClaimHash(uint64(bidLo), uint64(bidHi));
+			for (;;)
+			{
+				if (sClaimChainGen[i] != sClaimChainGenCur)
+					break;
+				if (sClaimChainKey[i] == key)
+				{
+					idx = sClaimChainHead[i];
+					break;
+				}
+				i = (i + 1) & (sClaimIdxSlots - 1);
+			}
+		}
+		for (; idx != 0xFFFFFFFFu; idx = sStepPairRecords[idx].mNextSamePair)
+		{
+			const StepPairRecord &r = sStepPairRecords[idx];
 			const VoxelStepBody *b1 = sStepBodyLookup(r.mShape1);
 			const VoxelStepBody *b2 = sStepBodyLookup(r.mShape2);
 			if (b1 == nullptr || b2 == nullptr)
-				continue;		// 非体素侧叶子（体素×凸）⇒ 不属于这对
-			bool side1 = (b1->mBodyID == inWallBodyID && b2->mBodyID == inPunchBodyID);
-			bool side2 = (b1->mBodyID == inPunchBodyID && b2->mBodyID == inWallBodyID);
+				continue;
+			const bool side1 = (b1->mBodyID == inWallBodyID && b2->mBodyID == inPunchBodyID);
+			const bool side2 = (b1->mBodyID == inPunchBodyID && b2->mBodyID == inWallBodyID);
 			if (!side1 && !side2)
 				continue;
-
-			float s1 = side1 ? r.mStrength1 : r.mStrength2;
-			uint count1 = side1 ? r.mCount1 : r.mCount2;
-			const uint32_t *cells1 = side1 ? r.mCells1 : r.mCells2;
-			const uint16_t leaf1_idx = outLeafIdx != nullptr ? (side1 ? b1->mLeafIndex : b2->mLeafIndex) : uint16_t(0);
-			strength += s1;
-			if (outCells != nullptr && inCapacity > 0)
+			sAggOneRecord(r, side1, b1, b2, strength, outCells, inCapacity, outLeafIdx, copied,
+				strength2, outCells2, inCapacity2, outLeafIdx2, copied2);
+		}
+		if (idx == 0xFFFFFFFFu && (inWallBodyID == 0 || inPunchBodyID == 0))
+		{
+			for (uint i = 0; i < sStepPairRecordCount; ++i)
 			{
-				if (count1 > inCapacity - copied)
-					count1 = inCapacity - copied;
-				memcpy(outCells + copied, cells1, count1 * sizeof(uint32_t));
-				if (outLeafIdx != nullptr)
-					for (uint c = 0; c < count1; ++c)
-						outLeafIdx[copied + c] = leaf1_idx;
-				copied += count1;
-			}
-
-			float s2 = side1 ? r.mStrength2 : r.mStrength1;
-			uint count2 = side1 ? r.mCount2 : r.mCount1;
-			const uint32_t *cells2 = side1 ? r.mCells2 : r.mCells1;
-			const uint16_t leaf2_idx = outLeafIdx2 != nullptr ? (side1 ? b2->mLeafIndex : b1->mLeafIndex) : uint16_t(0);
-			strength2 += s2;
-			if (outCells2 != nullptr && inCapacity2 > 0)
-			{
-				if (count2 > inCapacity2 - copied2)
-					count2 = inCapacity2 - copied2;
-				memcpy(outCells2 + copied2, cells2, count2 * sizeof(uint32_t));
-				if (outLeafIdx2 != nullptr)
-					for (uint c = 0; c < count2; ++c)
-						outLeafIdx2[copied2 + c] = leaf2_idx;
-				copied2 += count2;
+				const StepPairRecord &r = sStepPairRecords[i];
+				const VoxelStepBody *b1 = sStepBodyLookup(r.mShape1);
+				const VoxelStepBody *b2 = sStepBodyLookup(r.mShape2);
+				if (b1 == nullptr || b2 == nullptr)
+					continue;
+				const bool side1 = (b1->mBodyID == inWallBodyID && b2->mBodyID == inPunchBodyID);
+				const bool side2 = (b1->mBodyID == inPunchBodyID && b2->mBodyID == inWallBodyID);
+				if (!side1 && !side2)
+					continue;
+				sAggOneRecord(r, side1, b1, b2, strength, outCells, inCapacity, outLeafIdx, copied,
+					strength2, outCells2, inCapacity2, outLeafIdx2, copied2);
 			}
 		}
 		if (outStrength != nullptr)

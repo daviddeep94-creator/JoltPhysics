@@ -5238,13 +5238,20 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 		CHECK(nAF > 0);
 		CHECK(nBF > 0);
 
-		// ---- 第 2 遍：同一批记录，设快照 ⇒ 快速路径（bodyID 11 / 22 任意取）----
+		// ---- 第 2 遍：同样几何**重跑一步**，快照先设好（生产顺序：步首设快照 → 窄相位 claim
+		//   时顺带建 bodyID 对链）⇒ 快路径（bodyID 11 / 22 任意取）。★ 快照必须在 claim 之前：
+		//   链是 claim 时建的，事后设快照补不了链（生产里不可能出现这种顺序）。
+		VoxelShape::sBeginStepPairs();
 		VoxelStepBody snap[2];
 		snap[0].mLeaf = lower.mShape.GetPtr();
 		snap[0].mBodyID = 11;
 		snap[1].mLeaf = upper.mShape.GetPtr();
 		snap[1].mBodyID = 22;
 		VoxelShape::sSetStepBodies(snap, 2, VoxelStepBreakConfig());
+		collector.Reset();
+		sCollide(lower.mShape, Mat44::sTranslation(Vec3(0, cHalfExtent, 0)),
+				 upper.mShape, Mat44::sTranslation(Vec3(0, 3.0f * cHalfExtent - 0.05f, 0)),
+				 settings, collector);
 		uint nBS = 0;
 		uint nAS = VoxelShape::sGetStepPairDataAggregated(
 			lower.mShape.GetPtr(), upper.mShape.GetPtr(),
