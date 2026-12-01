@@ -707,6 +707,24 @@ public:
 	/// 步后读回本步的破记录（C# Flush 开头调，把破帧补成 PairEvent）。返回条数。
 	static uint				sGetStepBreakRecords(VoxelStepBreakRecord *outRecords, uint inCapacity);
 
+	/// ★★★ 批量读侧（2026-12-01）：把**全部**破记录的格号/Σ承压一次聚合进缓存。
+	///   旧口径 = C# 每条破记录调一次 sGetStepPairDataAggregated，每次都「收集两根形状的
+	///   全部叶子 + 重建哈希索引 + 线性扫全账本」⇒ O(破对数 × (叶数 + 账本))，几百对破时
+	///   纯平方级浪费（实测 Imp-EarlyBreaks p90 1.4ms）。
+	///   批量口径：叶子归属用步首快照哈希（sStepBodyLookup，零收集）直接查，账本只扫
+	///   **一遍**，按 bodyID 对哈希拼进各破记录的槽位 ⇒ O(账本 + 总格数)。
+	///   缓存步内有效（sBeginStepPairs / sSet* 作废），C# 两段式调用：
+	///     第一段 outSizes != null && outMeta == nullptr ⇒ 只报尺寸 [对数, A侧总格, B侧总格]；
+	///     第二段 outMeta != null ⇒ 按第一段报的尺寸分配后填充（meta 每对 4 项：
+	///     offA cntA offB cntB；strength 每对 2 项；cells/leaf 平行数组）。
+	///   meta 槽位与 sStepBreakRecords **一一对应**（含零格号的记录）⇒ C# 记录表第 i 条
+	///   对应 meta 第 i 对。inPerPairCap = 每对每侧格号上限（对齐旧版 inCapacity 语义）。
+	///   返回 = 破记录条数；false = 缓存构建失败（内部状态异常）。
+	static bool				sGetStepBreakBatch(uint32_t *outSizes, uint32_t *outMeta, float *outStrength,
+	                                           uint32_t *outCellsA, uint16_t *outLeafA, uint32_t inCapA,
+	                                           uint32_t *outCellsB, uint16_t *outLeafB, uint32_t inCapB,
+	                                           uint32_t inPerPairCap);
+
 	/// ★★★ 窄相位两段式（body 对级统一判破，2026-11-09）：窄相位的「记账趟 / 几何趟」模式开关。
 	///   0 = 正常趟（记账 + 接触几何一趟跑完）；1 = 记账趟（只做 4³ 记账，不产接触几何）；
 	///   2 = 几何趟（只产接触几何，记账已在记账趟做完，不重复做）。
@@ -739,7 +757,8 @@ public:
 	static uint				sGetStepPairDataAggregated(const void *inWallRoot, const void *inPunchRoot,
 	                                                   float *outStrength, uint32_t *outCells, uint inCapacity, uint16_t *outLeafIdx,
 	                                                   float *outStrength2, uint32_t *outCells2, uint inCapacity2, uint16_t *outLeafIdx2,
-	                                                   uint *outCount2);
+	                                                   uint *outCount2,
+	                                                   uint32 inWallBodyID = 0, uint32 inPunchBodyID = 0);
 
 	// 见 Shape::GetMaterial
 	virtual const PhysicsMaterial *	GetMaterial(const SubShapeID &inSubShapeID) const override;

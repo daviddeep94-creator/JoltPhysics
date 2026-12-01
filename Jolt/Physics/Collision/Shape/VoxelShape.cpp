@@ -217,6 +217,9 @@ static inline uint64 sStepBodyHash(const void *inLeaf)
 	return h;
 }
 
+// 批量读侧缓存作废（定义在 sGetStepBreakRecords 后；步界/清表点调用）
+static inline void sInvalidateBreakBatch();
+
 static inline const VoxelStepBody *sStepBodyLookup(const void *inLeaf)
 {
 	if (sStepBodyMask == 0 || inLeaf == nullptr)
@@ -429,6 +432,7 @@ void VoxelShape::sSetStepBodies(const VoxelStepBody *inBodies, uint inCount,
 	sStepBreakEnabled = inConfig.mEnabled != 0
 	                 && inConfig.mForceFullNarrow == 0
 	                 && !sStepBodies.empty();
+	sInvalidateBreakBatch();	// 破记录按步清零 ⇒ 批量读缓存也是按步的
 	lock_guard<mutex> lock(sStepBreakMutex);
 	sStepBreakRecords.clear();
 }
@@ -439,6 +443,7 @@ void VoxelShape::sSetStepBreakCfgOnly(const VoxelStepBreakConfig &inConfig)
 	sStepBreakEnabled = inConfig.mEnabled != 0
 	                 && inConfig.mForceFullNarrow == 0
 	                 && !sStepBodies.empty();
+	sInvalidateBreakBatch();
 	lock_guard<mutex> lock(sStepBreakMutex);
 	sStepBreakRecords.clear();
 }
@@ -452,6 +457,7 @@ void VoxelShape::sClearStepBodies()
 	sLastEntryData = nullptr;	// 摊平表作废 ⇒ 下次 sSetStepBodies 必重建哈希
 	sLastEntryCount = 0;
 	sStepBreakEnabled = false;
+	sInvalidateBreakBatch();	// 快照变了 ⇒ 批量读缓存里的叶子归属全作废
 	lock_guard<mutex> lock(sStepBreakMutex);
 	sStepBreakRecords.clear();
 }
@@ -465,6 +471,220 @@ uint VoxelShape::sGetStepBreakRecords(VoxelStepBreakRecord *outRecords, uint inC
 	memcpy(outRecords, sStepBreakRecords.data(), size_t(n) * sizeof(VoxelStepBreakRecord));
 	return n;
 }
+
+// ---- 批量读侧缓存（sGetStepBreakBatch）----
+// 步内有效：sBeginStepPairs（账本清零）/ sSetStepBodies / sSetStepBreakCfgOnly /
+// sClearStepBodies（破记录清零）任一发生即作废，下次读取重建。破记录只在步进内写入，
+// C# 的读取都在步进后、下一步开始前 ⇒ 读侧两次调用之间缓存稳定。
+static std::vector<uint32_t>	sBatchMeta;			// 每对 4 项：offA cntA offB cntB
+static std::vector<float>		sBatchStrength;		// 每对 2 项：A（=记录 body1 侧）、B
+static std::vector<uint32_t>	sBatchCellsA, sBatchCellsB;
+static std::vector<uint16_t>	sBatchLeafA, sBatchLeafB;
+static uint32					sBatchCap = 0;		// 构建时用的每对每侧格号上限
+static bool						sBatchValid = false;
+
+static inline void sInvalidateBreakBatch()
+{
+	sBatchValid = false;
+}
+/// 一次聚合：账本只扫两遍（第一遍计数，第二遍填充；叶子归属查步首快照哈希，
+/// 不收集叶子）。bodyID 对 → 破记录槽位用临时开放寻址表（尺寸 O(破对数)，破帧才有开销）。
+/// ★ meta 槽位与 sStepBreakRecords 一一对应：先给每条记录开槽（含零格号的），
+///   再扫账本往槽里拼 ⇒ C# 记录表第 i 条对应 meta 第 i 对。
+/// ★ 第一遍就按 inPerPairCap 封顶，缓冲按**实际总量**精确分配
+///   （不能按 对数×上限 预留：1024 对 × 8192 格 × 两侧 ≈ 100MB，破帧首建就爆）。
+static void sBuildBreakBatch(uint32_t inPerPairCap)
+{
+	sBatchMeta.clear();
+	sBatchStrength.clear();
+	sBatchCellsA.clear();
+	sBatchCellsB.clear();
+	sBatchLeafA.clear();
+	sBatchLeafB.clear();
+
+	// bodyID 对 → (记录下标 | flip 标志 << 31)。key = (小ID << 32) | 大ID，
+	// flip = 查询方向与插入方向相反（shape1 的 body 是记录的 body2 侧）。
+	uint32 slots = 64;
+	while (slots < uint32(sStepBreakRecords.size()) * 4u)
+		slots <<= 1;
+	std::vector<uint64> keys(slots, 0);
+	std::vector<uint32> vals(slots, 0xFFFFFFFFu);
+	const uint32 mask = slots - 1;
+	auto insertKey = [mask, &keys, &vals](uint64 inKey, uint32 inVal)
+	{
+		uint32 i = uint32((inKey * 0x9E3779B97F4A7C15ULL) >> 32) & mask;
+		for (;;)
+		{
+			if (vals[i] == 0xFFFFFFFFu) { keys[i] = inKey; vals[i] = inVal; return; }
+			if (keys[i] == inKey) return;		// 同一对双序去重：首条为准
+			i = (i + 1) & mask;
+		}
+	};
+	auto lookupKey = [mask, &keys, &vals](uint64 inKey) -> uint32
+	{
+		uint32 i = uint32((inKey * 0x9E3779B97F4A7C15ULL) >> 32) & mask;
+		for (;;)
+		{
+			if (vals[i] == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+			if (keys[i] == inKey) return vals[i];
+			i = (i + 1) & mask;
+		}
+	};
+
+	{
+		lock_guard<mutex> lock(sStepBreakMutex);
+		const uint32 pairCount = uint32(sStepBreakRecords.size());
+		sBatchMeta.resize(size_t(pairCount) * 4u, 0);		// cnt 恒 0，off 第二遍回填
+		sBatchStrength.resize(size_t(pairCount) * 2u, 0.0f);
+		std::vector<uint32> cntA(pairCount, 0), cntB(pairCount, 0);
+		// 承压在计数趟就累加完（第二遍不再碰 strength）
+		{
+			lock_guard<mutex> pairLock(sStepPairMutex);
+			for (uint i = 0; i < sStepPairRecordCount; ++i)
+			{
+				const StepPairRecord &r = sStepPairRecords[i];
+				const VoxelStepBody *b1 = sStepBodyLookup(r.mShape1);
+				const VoxelStepBody *b2 = sStepBodyLookup(r.mShape2);
+				if (b1 == nullptr || b2 == nullptr)
+					continue;	// 非体素侧 / 快照外的叶子（理论不可达）⇒ 不属于任何破对
+				const uint64 lo = b1->mBodyID < b2->mBodyID ? b1->mBodyID : b2->mBodyID;
+				const uint64 hi = b1->mBodyID < b2->mBodyID ? b2->mBodyID : b1->mBodyID;
+				const uint32 hit = lookupKey((lo << 32) | hi);
+				if (hit == 0xFFFFFFFFu)
+					continue;	// 这对叶子没判破 ⇒ 账留作它用（不进破事件）
+				const bool flip = (b1->mBodyID != sStepBreakRecords[hit].mBodyID1);
+				// A = 记录 body1（墙）侧，B = body2 侧。flip = shape1 在 punch 侧
+				// （= 旧口径的 side2）⇒ 墙侧账是 shape2 的 mStrength2/mCount2。
+				if (flip)
+				{
+					sBatchStrength[size_t(hit) * 2u + 0u] += r.mStrength2;
+					sBatchStrength[size_t(hit) * 2u + 1u] += r.mStrength1;
+					cntA[hit] += std::min<uint>(r.mCount2, inPerPairCap - cntA[hit]);
+					cntB[hit] += std::min<uint>(r.mCount1, inPerPairCap - cntB[hit]);
+				}
+				else
+				{
+					sBatchStrength[size_t(hit) * 2u + 0u] += r.mStrength1;
+					sBatchStrength[size_t(hit) * 2u + 1u] += r.mStrength2;
+					cntA[hit] += std::min<uint>(r.mCount1, inPerPairCap - cntA[hit]);
+					cntB[hit] += std::min<uint>(r.mCount2, inPerPairCap - cntB[hit]);
+				}
+			}
+		}
+		// meta 偏移 = 破记录顺序的前缀和（A 块、B 块各一张连续表）
+		uint32 offA = 0, offB = 0;
+		for (uint32 i = 0; i < pairCount; ++i)
+		{
+			sBatchMeta[size_t(i) * 4u + 0u] = offA;
+			sBatchMeta[size_t(i) * 4u + 1u] = cntA[i];
+			sBatchMeta[size_t(i) * 4u + 2u] = offB;
+			sBatchMeta[size_t(i) * 4u + 3u] = cntB[i];
+			offA += cntA[i];
+			offB += cntB[i];
+		}
+		sBatchCellsA.resize(offA);
+		sBatchCellsB.resize(offB);
+		sBatchLeafA.resize(offA);
+		sBatchLeafB.resize(offB);
+
+		// 第二遍：填充（格号 + 叶子下标；叶子下标 = 快照表 mLeafIndex，
+		// 收集序与 sCollectVoxelLeaves 一致 ⇒ 旧口径 sLeafIndexBuild 的下标语义相同）
+		if (offA > 0 || offB > 0)
+		{
+			lock_guard<mutex> pairLock(sStepPairMutex);
+			// ★ 填充游标 = 槽内**已写**数（不是剩余预算）：同一对的多条记录依次
+			//   往 off+pos 处接续写，pos 归零会互相覆盖（对拍抓过这个 bug）。
+			std::vector<uint32> posA(pairCount, 0), posB(pairCount, 0);
+			for (uint i = 0; i < sStepPairRecordCount; ++i)
+			{
+				const StepPairRecord &r = sStepPairRecords[i];
+				const VoxelStepBody *b1 = sStepBodyLookup(r.mShape1);
+				const VoxelStepBody *b2 = sStepBodyLookup(r.mShape2);
+				if (b1 == nullptr || b2 == nullptr)
+					continue;
+				const uint64 lo = b1->mBodyID < b2->mBodyID ? b1->mBodyID : b2->mBodyID;
+				const uint64 hi = b1->mBodyID < b2->mBodyID ? b2->mBodyID : b1->mBodyID;
+				const uint32 hit = lookupKey((lo << 32) | hi);
+				if (hit == 0xFFFFFFFFu)
+					continue;
+				const bool flip = (b1->mBodyID != sStepBreakRecords[hit].mBodyID1);
+				const uint32 offAi = sBatchMeta[size_t(hit) * 4u + 0u];
+				const uint32 offBi = sBatchMeta[size_t(hit) * 4u + 2u];
+				// A（墙）侧：flip ⇒ 墙账是 shape2 的 mCount2/mCells2，叶子 b2。
+				const uint32 roomA = cntA[hit] - posA[hit];
+				uint32 n = std::min<uint>(flip ? r.mCount2 : r.mCount1, roomA);
+				const uint32_t *cells = flip ? r.mCells2 : r.mCells1;
+				const uint16 leaf = flip ? b2->mLeafIndex : b1->mLeafIndex;
+				for (uint c = 0; c < n; ++c)
+				{
+					sBatchCellsA[offAi + posA[hit]] = cells[c];
+					sBatchLeafA[offAi + posA[hit]] = leaf;
+					++posA[hit];
+				}
+				// B（punch）侧：flip ⇒ punch 账是 shape1 的。
+				const uint32 roomB = cntB[hit] - posB[hit];
+				n = std::min<uint>(flip ? r.mCount1 : r.mCount2, roomB);
+				cells = flip ? r.mCells1 : r.mCells2;
+				const uint16 leafB = flip ? b1->mLeafIndex : b2->mLeafIndex;
+				for (uint c = 0; c < n; ++c)
+				{
+					sBatchCellsB[offBi + posB[hit]] = cells[c];
+					sBatchLeafB[offBi + posB[hit]] = leafB;
+					++posB[hit];
+				}
+			}
+		}
+	}
+}
+
+bool VoxelShape::sGetStepBreakBatch(uint32_t *outSizes, uint32_t *outMeta, float *outStrength,
+                                    uint32_t *outCellsA, uint16_t *outLeafA, uint32_t inCapA,
+                                    uint32_t *outCellsB, uint16_t *outLeafB, uint32_t inCapB,
+                                    uint32_t inPerPairCap)
+{
+	if (inPerPairCap == 0)
+		inPerPairCap = 1;
+	if (!sBatchValid || sBatchCap != inPerPairCap)
+	{
+		sBuildBreakBatch(inPerPairCap);
+		sBatchCap = inPerPairCap;
+		sBatchValid = true;
+	}
+	const uint32 pairCount = uint32(sBatchMeta.size() / 4u);
+	if (outSizes != nullptr)
+	{
+		outSizes[0] = pairCount;
+		outSizes[1] = uint32(sBatchCellsA.size());
+		outSizes[2] = uint32(sBatchCellsB.size());
+	}
+	if (outMeta == nullptr)
+		return true;
+
+	// 第二段：按第一段报的尺寸分配；调用方缓冲不足就截断（对齐旧口径「宁可少挖」）。
+	{
+		const size_t n = size_t(pairCount) * 4u;
+		if (outMeta != nullptr)
+			memcpy(outMeta, sBatchMeta.data(), n * sizeof(uint32_t));
+		if (outStrength != nullptr)
+			memcpy(outStrength, sBatchStrength.data(), size_t(pairCount) * 2u * sizeof(float));
+		const uint32 nA = std::min<uint32>(uint32(sBatchCellsA.size()), inCapA);
+		if (outCellsA != nullptr && nA > 0)
+		{
+			memcpy(outCellsA, sBatchCellsA.data(), size_t(nA) * sizeof(uint32_t));
+			if (outLeafA != nullptr)
+				memcpy(outLeafA, sBatchLeafA.data(), size_t(nA) * sizeof(uint16_t));
+		}
+		const uint32 nB = std::min<uint32>(uint32(sBatchCellsB.size()), inCapB);
+		if (outCellsB != nullptr && nB > 0)
+		{
+			memcpy(outCellsB, sBatchCellsB.data(), size_t(nB) * sizeof(uint32_t));
+			if (outLeafB != nullptr)
+				memcpy(outLeafB, sBatchLeafB.data(), size_t(nB) * sizeof(uint16_t));
+		}
+	}
+	return true;
+}
+
 
 /// 把一格编成 x | y<<10 | z<<20（各 10 位）。越界轴直接钳住：宁可坐标错、不可越位污染其它轴。
 static inline uint32_t sPackCell(uint inX, uint inY, uint inZ)
@@ -621,6 +841,7 @@ void VoxelShape::sBeginStepPairs()
 
 	lock_guard<mutex> lock(sStepPairMutex);
 	sStepPairRecordCount = 0;
+	sInvalidateBreakBatch();	// 账本按步清零 ⇒ 批量读缓存跟着作废
 
 	// ★ 每步清空「整对 body 跨子 shape 累加器」，避免上一帧的强度残留在这一帧误判。
 	for (uint i = 0; i < sStrengthShards; ++i)
@@ -757,7 +978,8 @@ static inline uint32_t sLeafIndexLookup(const void *inKey)
 uint VoxelShape::sGetStepPairDataAggregated(const void *inWallRoot, const void *inPunchRoot,
                                             float *outStrength, uint32_t *outCells, uint inCapacity, uint16_t *outLeafIdx,
                                             float *outStrength2, uint32_t *outCells2, uint inCapacity2, uint16_t *outLeafIdx2,
-                                            uint *outCount2)
+                                            uint *outCount2,
+                                            uint32 inWallBodyID, uint32 inPunchBodyID)
 {
 	if (outStrength != nullptr)
 		*outStrength = 0.0f;
@@ -768,6 +990,71 @@ uint VoxelShape::sGetStepPairDataAggregated(const void *inWallRoot, const void *
 	if (inWallRoot == nullptr || inPunchRoot == nullptr)
 		return 0;
 
+	// ★★★ 快照快速路径（2026-12-01）：与批量读侧同款——叶子归属直接查步首快照哈希
+	//   （sStepBodyLookup），不再「收集两根形状全部叶子 + 重建哈希索引」。正常帧接触回调
+	//   每对调一次本函数，几百对接触 = 每步几百次全量收叶（2×4096 Array 分配 + 建表），
+	//   和早破路径同款平方级浪费。叶子下标语义不变（快照 mLeafIndex = 收集序下标）。
+	//   匹配口径从「叶子 ∈ 根形状」换成「叶子所属 body ID 相等」：快照覆盖全部 body 的
+	//   全部叶子时两者等价（同一叶子不会挂在两个 body 下）。
+	if (sStepBodyMask != 0)
+	{
+		lock_guard<mutex> lock(sStepPairMutex);
+		float strength = 0.0f, strength2 = 0.0f;
+		uint copied = 0, copied2 = 0;
+		for (uint i = 0; i < sStepPairRecordCount; ++i)
+		{
+			const StepPairRecord &r = sStepPairRecords[i];
+			const VoxelStepBody *b1 = sStepBodyLookup(r.mShape1);
+			const VoxelStepBody *b2 = sStepBodyLookup(r.mShape2);
+			if (b1 == nullptr || b2 == nullptr)
+				continue;		// 非体素侧叶子（体素×凸）⇒ 不属于这对
+			bool side1 = (b1->mBodyID == inWallBodyID && b2->mBodyID == inPunchBodyID);
+			bool side2 = (b1->mBodyID == inPunchBodyID && b2->mBodyID == inWallBodyID);
+			if (!side1 && !side2)
+				continue;
+
+			float s1 = side1 ? r.mStrength1 : r.mStrength2;
+			uint count1 = side1 ? r.mCount1 : r.mCount2;
+			const uint32_t *cells1 = side1 ? r.mCells1 : r.mCells2;
+			const uint16_t leaf1_idx = outLeafIdx != nullptr ? (side1 ? b1->mLeafIndex : b2->mLeafIndex) : uint16_t(0);
+			strength += s1;
+			if (outCells != nullptr && inCapacity > 0)
+			{
+				if (count1 > inCapacity - copied)
+					count1 = inCapacity - copied;
+				memcpy(outCells + copied, cells1, count1 * sizeof(uint32_t));
+				if (outLeafIdx != nullptr)
+					for (uint c = 0; c < count1; ++c)
+						outLeafIdx[copied + c] = leaf1_idx;
+				copied += count1;
+			}
+
+			float s2 = side1 ? r.mStrength2 : r.mStrength1;
+			uint count2 = side1 ? r.mCount2 : r.mCount1;
+			const uint32_t *cells2 = side1 ? r.mCells2 : r.mCells1;
+			const uint16_t leaf2_idx = outLeafIdx2 != nullptr ? (side1 ? b2->mLeafIndex : b1->mLeafIndex) : uint16_t(0);
+			strength2 += s2;
+			if (outCells2 != nullptr && inCapacity2 > 0)
+			{
+				if (count2 > inCapacity2 - copied2)
+					count2 = inCapacity2 - copied2;
+				memcpy(outCells2 + copied2, cells2, count2 * sizeof(uint32_t));
+				if (outLeafIdx2 != nullptr)
+					for (uint c = 0; c < count2; ++c)
+						outLeafIdx2[copied2 + c] = leaf2_idx;
+				copied2 += count2;
+			}
+		}
+		if (outStrength != nullptr)
+			*outStrength = strength;
+		if (outStrength2 != nullptr)
+			*outStrength2 = strength2;
+		if (outCount2 != nullptr)
+			*outCount2 = copied2;
+		return copied;
+	}
+
+	// ---- 旧路径（无快照：单测 / 旧入口）原样保留 ----
 	// 两侧各收集叶子 VoxelShape（单 shape 时就是根自己）
 	Array<const void *> wallLeaves, punchLeaves;
 	sCollectVoxelLeaves(reinterpret_cast<const Shape *>(inWallRoot), wallLeaves);

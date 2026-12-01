@@ -5205,6 +5205,80 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 		}
 	}
 
+	/// ★ 对拍（2026-12-01）：聚合读侧的**快照快速路径**（leaf→body 查表）与**旧收叶路径**
+	///   必须产出逐位一致的结果。同一批步进记录分两步读：先无快照（旧路径），再设快照
+	///   （快速路径），比较格号 / 叶子下标 / Σ承压。sSetStepBodies 只清**破记录**，
+	///   不清步进记录 ⇒ 同一步的账能读两遍。
+	TEST_CASE("StepPairAggregatedSnapshotParity")
+	{
+		VoxelObject lower(cNumVoxels, cNumVoxels, cNumVoxels, cVoxelSize);
+		sMakeCube(lower);
+		VoxelObject upper(cNumVoxels, cNumVoxels, cNumVoxels, cVoxelSize);
+		sMakeCube(upper);
+
+		CollideShapeSettings settings;
+		AllHitCollisionCollector<CollideShapeCollector> collector;
+		static float sStrengthA = 0.0f, sStrengthB = 0.0f;
+		static uint32_t sCellsA[4096], sCellsB[4096];
+		static uint16_t sLeafA[4096], sLeafB[4096];
+		static float sStrengthA2 = 0.0f, sStrengthB2 = 0.0f;
+		static uint32_t sCellsA2[4096], sCellsB2[4096];
+		static uint16_t sLeafA2[4096], sLeafB2[4096];
+
+		// ---- 第 1 遍：无快照 ⇒ 旧收叶路径 ----
+		VoxelShape::sBeginStepPairs();
+		sCollide(lower.mShape, Mat44::sTranslation(Vec3(0, cHalfExtent, 0)),
+				 upper.mShape, Mat44::sTranslation(Vec3(0, 3.0f * cHalfExtent - 0.05f, 0)),
+				 settings, collector);
+		uint nBF = 0;
+		uint nAF = VoxelShape::sGetStepPairDataAggregated(
+			lower.mShape.GetPtr(), upper.mShape.GetPtr(),
+			&sStrengthA, sCellsA, 4096, sLeafA,
+			&sStrengthB, sCellsB, 4096, sLeafB, &nBF);
+		CHECK(nAF > 0);
+		CHECK(nBF > 0);
+
+		// ---- 第 2 遍：同一批记录，设快照 ⇒ 快速路径（bodyID 11 / 22 任意取）----
+		VoxelStepBody snap[2];
+		snap[0].mLeaf = lower.mShape.GetPtr();
+		snap[0].mBodyID = 11;
+		snap[1].mLeaf = upper.mShape.GetPtr();
+		snap[1].mBodyID = 22;
+		VoxelShape::sSetStepBodies(snap, 2, VoxelStepBreakConfig());
+		uint nBS = 0;
+		uint nAS = VoxelShape::sGetStepPairDataAggregated(
+			lower.mShape.GetPtr(), upper.mShape.GetPtr(),
+			&sStrengthA2, sCellsA2, 4096, sLeafA2,
+			&sStrengthB2, sCellsB2, 4096, sLeafB2, &nBS, 11, 22);
+		CHECK(nAS == nAF);
+		CHECK(nBS == nBF);
+		CHECK(memcmp(sCellsA, sCellsA2, nAF * sizeof(uint32_t)) == 0);
+		CHECK(memcmp(sCellsB, sCellsB2, nBF * sizeof(uint32_t)) == 0);
+		CHECK(memcmp(sLeafA, sLeafA2, nAF * sizeof(uint16_t)) == 0);
+		CHECK(memcmp(sLeafB, sLeafB2, nBF * sizeof(uint16_t)) == 0);
+		sCheckApproxEqual(sStrengthA2, sStrengthA, 1.0e-4);
+		sCheckApproxEqual(sStrengthB2, sStrengthB, 1.0e-4);
+
+		// ---- 第 3 遍：对调方向（窄相位把撞击叶记在 shape1 的 flip 形态）----
+		VoxelShape::sBeginStepPairs();
+		collector.Reset();
+		sCollide(upper.mShape, Mat44::sTranslation(Vec3(0, 3.0f * cHalfExtent - 0.05f, 0)),
+				 lower.mShape, Mat44::sTranslation(Vec3(0, cHalfExtent, 0)),
+				 settings, collector);
+		uint nBR = 0;
+		uint nAR = VoxelShape::sGetStepPairDataAggregated(
+			lower.mShape.GetPtr(), upper.mShape.GetPtr(),
+			&sStrengthA2, sCellsA2, 4096, sLeafA2,
+			&sStrengthB2, sCellsB2, 4096, sLeafB2, &nBR, 11, 22);
+		CHECK(nAR > 0);
+		CHECK(nBR > 0);
+		// 对调窄相位后墙侧（lower = bodyID 11）的账不变：对称场景 Σ 与格数一致
+		CHECK(nAR == nAS);
+		CHECK(nBR == nBS);
+
+		VoxelShape::sClearStepBodies();		// 还原：不留快照给后面的用例
+	}
+
 	/// ★ 诊断：同一次窄相位调用后读**两侧**的步进记录 —— 验证 A/B 两侧的格号数与
 	///   Σ承压是否对称（动×动 / 撞体自身判破全靠 B 侧有账）。
 	///   第二段 = 复现现场的**深穿透**（判破 ⇒ sensor ⇒ 无响应 ⇒ 动态体嵌进静态体）。
