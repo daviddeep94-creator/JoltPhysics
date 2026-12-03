@@ -174,11 +174,11 @@ struct VoxelStepBodyPairAccum
 static std::unordered_map<uint64, VoxelStepBodyPairAccum> sThisStepStrength[1024];
 static inline uint64 sBodyPairKey(uint32 a, uint32 b) { return a < b ? (uint64(a) << 32) | b : (uint64(b) << 32) | a; }
 
-// ★★★ 窄相位两段式（提前判破用，2026-11-09）。
-//   0 = 正常趟：记账 + 接触几何一趟跑完（没有提前判破的 body 对走这里，行为与旧版逐字一致）。
-//   1 = 记账趟：只做 4³ 记账（不产接触流形）⇒ 该 body 对的 Σ 在这一趟里**全部累加完**。
-//   2 = 几何趟：只产接触几何（记账已在记账趟做完，不重复做）。
-//   thread_local：一个 body 对的两趟在同一个 worker 线程里跑完（ProcessBodyPair 内不跨线程）。
+// ★★★ 窄相位记账模式（提前判破用，2026-12-03 起默认走单趟）。
+//   0 = 正常趟：记账 + 接触几何一趟跑完（含提前判破的 body 对）。
+//   1 = 记账趟：只做 4³ 记账（不产接触流形）—— 两段式遗留，当前无调用方。
+//   2 = 几何趟：只产接触几何（记账已做完，不重复做）—— 两段式遗留，当前无调用方。
+//   thread_local：记账 / 判破结论 / 接触落地在同一个 worker 线程里完成（ProcessBodyPair 内不跨线程）。
 static thread_local int sSweepMode = 0;
 // 跨线程并发写不同 bpk ⇒ 用分片互斥：每个 shard 是独立 map，按 bpk 取模选 shard，避免全局锁序列化记账。
 static constexpr uint sStrengthShards = 1024;
@@ -392,6 +392,22 @@ bool VoxelShape::sTryBreakBodyPair(uint32 inBodyID1, uint32 inBodyID2)
 	if (sStepBreakRecords.size() < sMaxStepBreakRecords)
 		sStepBreakRecords.push_back(rec);
 	return true;
+}
+
+/// 单趟窄相位里判破结论的线程内单槽：写入点在 body 对回调末尾，消费点紧随其后
+/// （PhysicsSystem::ProcessBodyPair 落地接触之前）。thread_local 与 sSweepMode 同理由。
+static thread_local bool sStepBreakVerdict = false;
+
+void VoxelShape::sSetStepBreakVerdict(bool inBroken)
+{
+	sStepBreakVerdict = inBroken;
+}
+
+bool VoxelShape::sConsumeStepBreakVerdict()
+{
+	const bool broken = sStepBreakVerdict;
+	sStepBreakVerdict = false;
+	return broken;
 }
 
 void VoxelShape::sSetStepBodies(const VoxelStepBody *inBodies, uint inCount,

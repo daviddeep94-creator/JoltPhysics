@@ -19,6 +19,7 @@
 #include <Jolt/Physics/Collision/CollideConvexVsTriangles.h>
 #include <Jolt/Physics/Collision/ManifoldBetweenTwoFaces.h>
 #include <Jolt/Physics/Collision/Shape/ConvexShape.h>
+#include <Jolt/Physics/Collision/Shape/VoxelShape.h>
 #include <Jolt/Physics/Collision/SimShapeFilterWrapper.h>
 #include <Jolt/Physics/Collision/InternalEdgeRemovingCollector.h>
 #include <Jolt/Physics/Constraints/CalculateSolverSteps.h>
@@ -1222,19 +1223,21 @@ void PhysicsSystem::ProcessBodyPair(ContactAllocator &ioContactAllocator, const 
 			// Perform collision detection between the two shapes
 			mSimCollideBodyVsBody(*body1, *body2, transform1, transform2, settings, collector, shape_filter.GetFilter());
 
-			// Add the contacts
-			for (ContactManifold &manifold : collector.mManifolds)
-			{
-				// Normalize the normal (is a sum of all normals from merged manifolds)
-				manifold.mWorldSpaceNormal = manifold.mWorldSpaceNormal.Normalized();
+			// Add the contacts. Voxel step break verdict: broken means no contacts for this body pair.
+			const bool skip_contacts = VoxelShape::sConsumeStepBreakVerdict();
+			if (!skip_contacts)
+				for (ContactManifold &manifold : collector.mManifolds)
+				{
+					// Normalize the normal (is a sum of all normals from merged manifolds)
+					manifold.mWorldSpaceNormal = manifold.mWorldSpaceNormal.Normalized();
 
-				// If we still have too many points, prune them now
-				if (manifold.mRelativeContactPointsOn1.size() > 4)
-					PruneContactPoints(manifold.mWorldSpaceNormal, manifold.mRelativeContactPointsOn1, manifold.mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER(, manifold.mBaseOffset));
+					// If we still have too many points, prune them now
+					if (manifold.mRelativeContactPointsOn1.size() > 4)
+						PruneContactPoints(manifold.mWorldSpaceNormal, manifold.mRelativeContactPointsOn1, manifold.mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER(, manifold.mBaseOffset));
 
-				// Actually add the contact points to the manager
-				constraint_created |= mContactManager.AddContactConstraint(ioContactAllocator, body_pair_handle, *body1, *body2, manifold);
-			}
+					// Actually add the contact points to the manager
+					constraint_created |= mContactManager.AddContactConstraint(ioContactAllocator, body_pair_handle, *body1, *body2, manifold);
+				}
 		}
 		else
 		{
@@ -1244,12 +1247,10 @@ void PhysicsSystem::ProcessBodyPair(ContactAllocator &ioContactAllocator, const 
 			class NonReductionCollideShapeCollector : public CollideShapeCollector
 			{
 			public:
-								NonReductionCollideShapeCollector(PhysicsSystem *inSystem, ContactAllocator &ioContactAllocator, Body *inBody1, Body *inBody2, const ContactConstraintManager::BodyPairHandle &inPairHandle) :
+								NonReductionCollideShapeCollector(PhysicsSystem *inSystem, Body *inBody1, Body *inBody2) :
 					mSystem(inSystem),
-					mContactAllocator(ioContactAllocator),
 					mBody1(inBody1),
-					mBody2(inBody2),
-					mBodyPairHandle(inPairHandle)
+					mBody2(inBody2)
 				{
 				}
 
@@ -1304,24 +1305,26 @@ void PhysicsSystem::ProcessBodyPair(ContactAllocator &ioContactAllocator, const 
 					manifold.mSubShapeID1 = inResult.mSubShapeID1;
 					manifold.mSubShapeID2 = inResult.mSubShapeID2;
 
-					// Actually add the contact points to the manager
-					mConstraintCreated |= mSystem->mContactManager.AddContactConstraint(mContactAllocator, mBodyPairHandle, *mBody1, *mBody2, manifold);
+					// Defer adding until the body pair verdict is known (broken => no contacts at all).
+					mManifolds.push_back(manifold);
 				}
 
 				PhysicsSystem *		mSystem;
-				ContactAllocator &	mContactAllocator;
 				Body *				mBody1;
 				Body *				mBody2;
-				ContactConstraintManager::BodyPairHandle mBodyPairHandle;
 				bool				mValidateBodyPair = true;
-				bool				mConstraintCreated = false;
+				Array<ContactManifold>	mManifolds;
 			};
-			NonReductionCollideShapeCollector collector(this, ioContactAllocator, body1, body2, body_pair_handle);
+			NonReductionCollideShapeCollector collector(this, body1, body2);
 
 			// Perform collision detection between the two shapes
 			mSimCollideBodyVsBody(*body1, *body2, transform1, transform2, settings, collector, shape_filter.GetFilter());
 
-			constraint_created = collector.mConstraintCreated;
+			// Add the contacts. Voxel step break verdict: broken means no contacts for this body pair.
+			const bool skip_contacts = VoxelShape::sConsumeStepBreakVerdict();
+			if (!skip_contacts)
+				for (ContactManifold &manifold : collector.mManifolds)
+					constraint_created |= mContactManager.AddContactConstraint(ioContactAllocator, body_pair_handle, *body1, *body2, manifold);
 		}
 
 	#ifdef JPH_TRACK_SIMULATION_STATS

@@ -737,8 +737,12 @@ public:
 	///   判据 = 该 body 对的**全量 Σ承压**（两侧各一份）对比**该 body 对的估冲量**
 	///   （各 leaf pair 的估冲量取**最大** —— 估冲量 J=(1+e)|v·axis|/(1/m1+1/m2) 是 body 级的量，
 	///   逐 leaf pair 求和会把冲量放大 N 倍）。
-	///   返回 true = 这一对已判破 ⇒ 调用方**不要**再跑几何趟（不产接触流形 ⇒ 求解器不参与）。
+	///   返回 true = 这一对已判破 ⇒ 接触落地前丢弃整对的流形（求解器不参与）。
 	static bool				sTryBreakBodyPair(uint32 inBodyID1, uint32 inBodyID2);
+	/// ★ 单趟窄相位：判破结论从 body 对回调传给接触落地点的线程内通道。
+	///   写 = 窄相位跑完后写结论；读 = PhysicsSystem 落地接触前消费（破则不落地）。
+	static void				sSetStepBreakVerdict(bool inBroken);
+	static bool				sConsumeStepBreakVerdict();
 
 	static uint				sGetStepPairData(const void *inVoxelShape, const void *inOtherShape,
 	                                         float *outStrength, uint32_t *outCells, uint inCapacity);
