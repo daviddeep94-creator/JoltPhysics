@@ -1736,13 +1736,9 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 			CHECK(collector.mHits.size() > 0);
 			if (!collector.mHits.empty())
 			{
-				// Touching one face of the cube generates one contact per touched cell. The cells at the border
-				// of the face are only touched at a corner, so their contact is shallower and its axis is
-				// diagonal. With inscribed sphere cells (sUseSphereContacts) no cell is hit head on (a 16-wide
-				// grid has no center line): the deepest contacts are the 4 cells closest to the sphere axis,
-				// offset by half a cell in both y and z, so the depth is r1 + r2 - |d| instead of the 0.05 m
-				// that box cells (or the convex hull of the whole grid) report. This depth deficit at cell
-				// corners/edges is the known cost of the sphere approximation.
+				// Touching one face of the cube generates one contact per touched cell. Cells are boxes
+				// now (not inscribed spheres), so the deepest contact is the full 0.05 m overlap: the
+				// box face reaches the voxel face directly, with no half-cell corner deficit.
 				float max_depth = -FLT_MAX;
 				Vec3 deepest_axis = Vec3::sZero();
 				for (const CollideShapeResult &h : collector.mHits)
@@ -1751,13 +1747,8 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 						max_depth = h.mPenetrationDepth;
 						deepest_axis = h.mPenetrationAxis.Normalized();
 					}
-				// The nearest cell center along the sphere axis is the center of the outermost face cell,
-				// i.e. at (cHalfExtent - half_cell); the sphere is centered at 2 * cHalfExtent - 0.05.
-				float half_cell = 0.5f * cVoxelSize;
-				float axial = (2.0f * cHalfExtent - 0.05f) - (cHalfExtent - half_cell);
-				float deepest = (cHalfExtent + half_cell) - sqrtf(axial * axial + 2.0f * half_cell * half_cell);
-				Trace("sphere touch: %d hits, max depth %.5f, expected deepest %.5f", int(collector.mHits.size()), max_depth, deepest);
-				CHECK_APPROX_EQUAL(max_depth, deepest, 0.002f);
+				Trace("sphere touch: %d hits, max depth %.5f, expected %.5f", int(collector.mHits.size()), max_depth, 0.05f);
+				CHECK_APPROX_EQUAL(max_depth, 0.05f, 0.002f);
 				CHECK(abs(deepest_axis.GetX()) > 0.98f);
 
 				// No contact may be deeper than the actual overlap of the two shapes: the sphere is 0.05 m
@@ -1769,10 +1760,9 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 	}
 
 	/// Colliding a voxel grid against any other shape (convex shape, mesh, height field, plane) merges each
-	/// run of consecutive solid voxels along X into a single capsule: a capsule of
-	/// radius 0.5 cells covers exactly one cell, and a cylinder half
-	/// height of (L - 1) / 2 cells makes it cover L of them (the sphere centers land on the cell centers).
-	/// One capsule per run means the fixed cost of a shape query (dispatch, mesh tree traversal, result
+	/// run of consecutive solid voxels along X into a single stretched box: half extent (0.5, L/2, 0.5)
+	/// cells covers exactly L cells (the cell centers land on the box axis).
+	/// One box per run means the fixed cost of a shape query (dispatch, mesh tree traversal, result
 	/// construction) is paid once per run instead of once per cell -- that is where the win comes from, see
 	/// VoxelShapeMeshRunPrimitiveCost for the raw per-primitive costs of the same trade off.
 	TEST_CASE("VoxelShapeRunMerge")
@@ -1798,7 +1788,7 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 		Mat44 box_transform = Mat44::sTranslation(Vec3(0, 0.5f, 0));
 
 		{
-			// 20 solid cells, but a single run -> a single capsule -> a single contact instead of 20
+			// 20 solid cells, but a single run -> a single stretched box -> a single contact instead of 20
 			AllHitCollisionCollector<CollideShapeCollector> collector;
 			sCollide(bar.mShape, Mat44::sIdentity(), box, box_transform, settings, collector);
 
@@ -1809,30 +1799,24 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 		}
 
 		{
-			// Non-uniform scale: the cells cannot be merged (a capsule only allows a uniform scale), so the
-			// query falls back to one inscribed sphere per cell and the contact count goes back up. The
-			// scaled grid is 0.5 cells thick in Z, so its spheres have a radius of 0.5 * min(cell size)
-			// = 0.25 * cVoxelSize, and the cell centers stay at y = 0.
+			// Non-uniform scale: the cells cannot be merged into one stretched box (a single scalar scale
+			// must cover all three axes), so the query falls back to one unit box per cell and the contact
+			// count goes back up. The scaled grid is 0.5 cells thick in Z, so each box is 0.5 * cVoxelSize
+			// thick and its top face stays at y = +0.25 * cVoxelSize (cell centers at y = 0).
 			//
-			// * This also guards the transform convention of the per cell fallback: the scale of the cells is
-			//   handed to the narrow phase as the *shape* scale, so the transform of a cell must be a pure
-			//   rotation + translation. If the voxel scale ends up in its 3x3 part, CollideConvexVsConvex
-			//   inverts it with InversedRotationTranslation (a transpose, correct only for a rotation) and the
-			//   query is computed in a wrong space: with a non-uniform cell scale that silently produced 0
-			//   contacts for every cell.
-			// * The box must not be pushed down until the sphere centers reach its core face (y = 0.05, i.e.
-			//   the box at y = 0.45): the sphere core is a single point, so a center that lies exactly on the
-			//   core face gives a GJK closest distance of exactly 0, which is the "Indeterminate" case that
-			//   hands over to EPA - and EPA needs the origin to be strictly inside the Minkowski difference,
-			//   which it is not. That would be "no contact" for all 20 cells again. Keeping the box at y = 0.5
-			//   puts the centers half a cell below the core face, a clean 0.25 * cVoxelSize penetration per cell.
+			// This also guards the transform convention of the per cell fallback: the scale of the cells is
+			// handed to the narrow phase as the *shape* scale, so the transform of a cell must be a pure
+			// rotation + translation. If the voxel scale ends up in its 3x3 part, CollideConvexVsConvex
+			// inverts it with InversedRotationTranslation (a transpose, correct only for a rotation) and the
+			// query is computed in a wrong space: with a non-uniform cell scale that silently produced 0
+			// contacts for every cell.
 			AllHitCollisionCollector<CollideShapeCollector> collector;
 			CollisionDispatch::sCollideShapeVsShape(bar.mShape, box, Vec3(1.0f, 1.0f, 0.5f), Vec3::sOne(), Mat44::sIdentity(), box_transform, SubShapeIDCreator(), SubShapeIDCreator(), settings, collector);
 
 			Trace("non-uniform scale: %d contacts", int(collector.mHits.size()));
 			CHECK(collector.mHits.size() == 20);
 			for (const CollideShapeResult &h : collector.mHits)
-				CHECK_APPROX_EQUAL(h.mPenetrationDepth, 0.25f * cVoxelSize, 0.002f);
+				CHECK_APPROX_EQUAL(h.mPenetrationDepth, 0.5f * cVoxelSize, 0.002f);
 		}
 
 	// The merge happens on the mesh / height field / convex paths alike. The bar is lifted by 0.3 of a

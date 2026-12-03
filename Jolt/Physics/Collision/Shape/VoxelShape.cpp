@@ -6,8 +6,6 @@
 
 #include <Jolt/Physics/Collision/Shape/VoxelShape.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
-#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
-#include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/CompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/PolyhedronSubmergedVolumeCalculator.h>
 #include <Jolt/Physics/Collision/CollisionDispatch.h>
@@ -1881,9 +1879,6 @@ static float sGetProjectionRadius(const Mat44 &inTransform, Vec3Arg inScale, Vec
 ///   因为破坏要的是"这一击撞到的完整格集合"，截断它就会出现"洞挖不干净 ⇒ 越撞越穿"。
 int VoxelShape::sMaxContactPoints = 1024;
 
-/// 见 VoxelShape.h 里 sUseSphereContacts 的说明。默认开：体素 vs 其它形状每格用内切球。
-bool VoxelShape::sUseSphereContacts = true;
-
 /// 见 VoxelShape.h 里 sInteriorSkipPairs 的说明。默认 2 = 任一侧是内部格（6 邻全实心）就跳过该格对。
 int VoxelShape::sInteriorSkipPairs = 2;
 
@@ -2172,51 +2167,31 @@ const BoxShape *VoxelShape::sGetUnitBox()
 	return sUnitBox;
 }
 
-const SphereShape *VoxelShape::sGetUnitSphere()
-{
-	// 进程级单例，故意不释放（与 sGetUnitBox 同一套约定）。
-	//
-	// sUseSphereContacts 开启时，体素 vs 其它形状的窄相位用这个单位球代替单位盒：
-	// 半径 0.5（内切球），每格按格缩放乘上去。球 vs 任意形状是**点接触**（1 个点，无面），
-	// 一个 10 x 10 的落地面的接触点数从 100 格 x 4 点 = 400 降到 100 —— 而且球 vs 凸/球的
-	// 查询本身也比盒 vs 凸的 GJK/EPA 便宜。
-	//
-	// 角点是已知代价：格子的棱角不再参与碰撞（球缩进去了），贴墙走/棱上站立的手感会更"圆"。
-	// CastRay / shape cast 不用球（射线没有体积，用球会有洞），仍然走盒子路径。
-	static const SphereShape *sUnitSphere = []() {
-		SphereShape *sphere = new SphereShape(0.5f);
-		sphere->AddRef();
-		return sphere;
-	}();
-	return sUnitSphere;
-}
-
-const CapsuleShape *VoxelShape::sGetUnitCapsule(int inRunLength)
+const BoxShape *VoxelShape::sGetUnitStretchedBox(int inRunLength)
 {
 	JPH_ASSERT(inRunLength >= 2 && inRunLength <= cMaxRunLength);
 
-	// 进程级胶囊池（与 sGetUnitBox / sGetUnitSphere 同一套约定）。半径固定 0.5（半格），长度全靠圆柱
-	// 半高 (L - 1) / 2 承担：相邻格的球心间距 1、半径 0.5，串起来的 L 个球正好相切，中间的空隙由圆柱
-	// 填满 —— 乘上均匀的格缩放之后就是一根正好覆盖 L 个格子的胶囊。
-	//
-	// ★ 一次建好、之后只读：窄相位在多线程上跑（PhysicsSystem 的 CollideBodiesJob），所以这里不能有
-	//   惰性写入。函数内 static 的初始化本身是线程安全的。
+	// 进程级拉伸盒池（与 sGetUnitBox 同一套约定）。半尺寸 (0.5, L/2, 0.5)：沿局部 Y 拉长到 L 格，
+	// X/Z 保持半格 —— 乘上格缩放后正好覆盖 L 个连续格子。
+	// ★ 凸半径必须 0（同 sGetUnitBox）：默认 0.05 m 会把每格膨出圆角，细缝/薄墙被糊死。
+	// ★ 一次建好、之后只读：窄相位在多线程上跑（PhysicsSystem 的 CollideBodiesJob），不能有惰性写入。
+	//   函数内 static 的初始化本身是线程安全的。
 	struct Pool
 	{
-		const CapsuleShape *mCapsules[cMaxRunLength + 1] = { };
+		const BoxShape *mBoxes[cMaxRunLength + 1] = { };
 
 		Pool()
 		{
 			for (int i = 2; i <= cMaxRunLength; ++i)
 			{
-				CapsuleShape *capsule = new CapsuleShape(0.5f * float(i - 1), 0.5f);
-				capsule->AddRef();
-				mCapsules[i] = capsule;
+				BoxShape *box = new BoxShape(Vec3(0.5f, 0.5f * float(i), 0.5f), 0.0f);
+				box->AddRef();
+				mBoxes[i] = box;
 			}
 		}
 	};
 	static const Pool sPool;
-	return sPool.mCapsules[inRunLength];
+	return sPool.mBoxes[inRunLength];
 }
 
 bool VoxelShape::sGetCellRange(const AABox &inLocalBox, int &outMinX, int &outMinY, int &outMinZ, int &outMaxX, int &outMaxY, int &outMaxZ) const
@@ -4439,58 +4414,46 @@ void VoxelShape::sCollideConvexVsVoxel(const Shape *inShape1, const Shape *inSha
 	voxel->RecordDebugQueryBox(local_box);		// 调试：面板画"查询框"
 
 	const BoxShape *unit_box = sGetUnitBox();
-	const SphereShape *unit_sphere = sUseSphereContacts ? sGetUnitSphere() : nullptr;
 
-	// 格的均匀缩放（= 形状缩放 * 体素边长）。胶囊只支持均匀缩放，所以三轴不等长时整条查询退回逐格。
+	// 格的均匀缩放（= 形状缩放 * 体素边长）。拉伸盒沿游程方向拉长，必须能用一个标量缩放
+	// 覆盖三个轴，所以三轴不等长时整条查询退回逐格（每格用 inCellScale 各自缩放）。
 	Vec3 abs_cell_scale = (inScale2 * voxel->mVoxelSize).Abs();
 	float cell_scale = abs_cell_scale.ReduceMin();
 	bool uniform_cell_scale = cell_scale > 0.0f && abs_cell_scale.ReduceMax() <= cell_scale * (1.0f + 1.0e-4f);
 
-	if (unit_sphere != nullptr && uniform_cell_scale)
+	if (uniform_cell_scale)
 	{
-		// ---- 游程合并路径：沿 X 连续、体素值相同的实心格合成一根胶囊 ----
-		Vec3 sphere_scale = Vec3::sReplicate(cell_scale);
+		// ---- 游程合并路径：沿 X 连续、体素值相同的实心格合成一根拉伸盒 ----
+		Vec3 box_scale = Vec3::sReplicate(cell_scale);
 		voxel->sVisitSolidVoxelRunsInBox(local_box, inScale2, voxel_com2,
-			[inShape1, inScale1, inCenterOfMassTransform1, &inSubShapeIDCreator1, voxel, &inSubShapeIDCreator2, &inCollideShapeSettings, &out_collector, &inShapeFilter, unit_sphere, sphere_scale](int inX, int inRunLength, int inY, int inZ, const Mat44 &inFirstCellTransform, Vec3Arg inRunCenter, Vec3Arg inRunAxis)
+			[inShape1, inScale1, inCenterOfMassTransform1, &inSubShapeIDCreator1, voxel, &inSubShapeIDCreator2, &inCollideShapeSettings, &out_collector, &inShapeFilter, unit_box, box_scale](int inX, int inRunLength, int inY, int inZ, const Mat44 &inFirstCellTransform, Vec3Arg inRunCenter, Vec3Arg inRunAxis)
 			{
 				// 首格的 SubShapeID：游程内体素值相同，取材质/法线用首格都是对的
 				SubShapeIDCreator cell_id = voxel->EncodeSubShapeID(inSubShapeIDCreator2, uint(inX), uint(inY), uint(inZ));
 
 				if (inRunLength == 1)
 				{
-					// 单格游程：还是内切球（胶囊的圆柱半高必须 > 0，单格没有"段"）
-					CollisionDispatch::sCollideShapeVsShape(inShape1, unit_sphere, inScale1, sphere_scale, inCenterOfMassTransform1, inFirstCellTransform, inSubShapeIDCreator1, cell_id, inCollideShapeSettings, out_collector, inShapeFilter);
+					// 单格：一个单位盒（拉伸盒半高必须 > 0，单格没有"段"）
+					CollisionDispatch::sCollideShapeVsShape(inShape1, unit_box, inScale1, box_scale, inCenterOfMassTransform1, inFirstCellTransform, inSubShapeIDCreator1, cell_id, inCollideShapeSettings, out_collector, inShapeFilter);
 				}
 				else
 				{
-					// 一根胶囊覆盖整段：局部 Y 轴对齐到游程方向，中心落在游程中点
-					const CapsuleShape *capsule = sGetUnitCapsule(inRunLength);
-					Mat44 capsule_transform = Mat44::sRotationTranslation(Quat::sFromTo(Vec3::sAxisY(), inRunAxis), inRunCenter);
-					CollisionDispatch::sCollideShapeVsShape(inShape1, capsule, inScale1, sphere_scale, inCenterOfMassTransform1, capsule_transform, inSubShapeIDCreator1, cell_id, inCollideShapeSettings, out_collector, inShapeFilter);
+					// 一根拉伸盒覆盖整段：局部 Y 轴对齐到游程方向，中心落在游程中点
+					const BoxShape *stretched_box = sGetUnitStretchedBox(inRunLength);
+					Mat44 box_transform = Mat44::sRotationTranslation(Quat::sFromTo(Vec3::sAxisY(), inRunAxis), inRunCenter);
+					CollisionDispatch::sCollideShapeVsShape(inShape1, stretched_box, inScale1, box_scale, inCenterOfMassTransform1, box_transform, inSubShapeIDCreator1, cell_id, inCollideShapeSettings, out_collector, inShapeFilter);
 				}
 			});
 		return;
 	}
 
+	// 非均匀缩放兜底：每格就是一个独立的"凸盒子 vs 凸盒子"查询，交给常规凸-凸通道处理
 	voxel->sVisitSolidVoxelsInBox(local_box, inScale2, voxel_com2,
-		[inShape1, inScale1, inCenterOfMassTransform1, &inSubShapeIDCreator1, voxel, &inSubShapeIDCreator2, &inCollideShapeSettings, &out_collector, &inShapeFilter, unit_box, unit_sphere](int inX, int inY, int inZ, const Mat44 &inCellTransform, Vec3 inCellScale)
+		[inShape1, inScale1, inCenterOfMassTransform1, &inSubShapeIDCreator1, voxel, &inSubShapeIDCreator2, &inCollideShapeSettings, &out_collector, &inShapeFilter, unit_box](int inX, int inY, int inZ, const Mat44 &inCellTransform, Vec3 inCellScale)
 		{
 			// 该格的 SubShapeID：低若干位是 X，然后是 Y，最后是 Z。破坏系统据此知道该删哪一格。
 			SubShapeIDCreator cell_id = voxel->EncodeSubShapeID(inSubShapeIDCreator2, uint(inX), uint(inY), uint(inZ));
-
-			if (unit_sphere != nullptr)
-			{
-				// 内切球路径（非均匀缩放时的兜底）：半径 = 0.5 * min(缩放分量)（与体素 vs 体素格对筛选
-				// 阈值里的"半格"同一口径，保证球不超出格子）。球只支持均匀缩放，所以给 sReplicate 的统一缩放。
-				// 产出 1 个点接触（面为空时 ManifoldBetweenTwoFaces 退回单点，接触不会丢）。
-				Vec3 sphere_scale = Vec3::sReplicate(inCellScale.Abs().ReduceMin());
-				CollisionDispatch::sCollideShapeVsShape(inShape1, unit_sphere, inScale1, sphere_scale, inCenterOfMassTransform1, inCellTransform, inSubShapeIDCreator1, cell_id, inCollideShapeSettings, out_collector, inShapeFilter);
-			}
-			else
-			{
-				// 每格就是一个独立的"凸盒子 vs 凸盒子"查询，交给常规凸-凸通道处理
-				CollisionDispatch::sCollideShapeVsShape(inShape1, unit_box, inScale1, inCellScale, inCenterOfMassTransform1, inCellTransform, inSubShapeIDCreator1, cell_id, inCollideShapeSettings, out_collector, inShapeFilter);
-			}
+			CollisionDispatch::sCollideShapeVsShape(inShape1, unit_box, inScale1, inCellScale, inCenterOfMassTransform1, inCellTransform, inSubShapeIDCreator1, cell_id, inCollideShapeSettings, out_collector, inShapeFilter);
 		});
 }
 
@@ -4543,9 +4506,9 @@ void VoxelShape::sCollideVoxelVsVoxel(const Shape *inShape1, const Shape *inShap
 
 	// ---- 情况 B：对方是凸形状 / Mesh / HeightField / Plane -> 遍历实心格交给通用分发 ----
 	//
-	// 这里故意**没有**为每个体素 new 一个形状：所有格子共用同一个进程级单位盒子（sGetUnitBox()，或
-	// sUseSphereContacts 时的单位球 sGetUnitSphere()），而沿 X 连续、体素值相同的实心格再合并成
-	// 进程级胶囊池里的一根胶囊（sGetUnitCapsule）。所以内存开销与"是否体素形状"无关，恒等于体素数组本身。
+	// 这里故意**没有**为每个体素 new 一个形状：所有格子共用同一个进程级单位盒子（sGetUnitBox()），
+	// 而沿 X 连续、体素值相同的实心格再合并成一根拉伸盒（sGetUnitStretchedBox）。所以内存开销与
+	// "是否体素形状"无关，恒等于体素数组本身。
 
 	// 见 sCollideConvexVsVoxel：同样要按 mMaxSeparationDistance 外扩，否则"靠近但未重叠"的接触会整片丢失。
 	AABox shape2_world_bounds = inShape2->GetWorldSpaceBounds(inCenterOfMassTransform2, inScale2);
@@ -4554,53 +4517,45 @@ void VoxelShape::sCollideVoxelVsVoxel(const Shape *inShape1, const Shape *inShap
 	voxel->RecordDebugQueryBox(local_box);		// 调试：面板画"查询框"
 
 	const BoxShape *unit_box = sGetUnitBox();
-	const SphereShape *unit_sphere = sUseSphereContacts ? sGetUnitSphere() : nullptr;
 
-	// 格的均匀缩放（= 形状缩放 * 体素边长）。胶囊只支持均匀缩放，所以三轴不等长时整条查询退回逐格。
+	// 格的均匀缩放（= 形状缩放 * 体素边长）。拉伸盒沿游程方向拉长，必须能用一个标量缩放
+	// 覆盖三个轴，所以三轴不等长时整条查询退回逐格（每格用 inCellScale 各自缩放）。
 	Vec3 abs_cell_scale = (inScale1 * voxel->mVoxelSize).Abs();
 	float cell_scale = abs_cell_scale.ReduceMin();
 	bool uniform_cell_scale = cell_scale > 0.0f && abs_cell_scale.ReduceMax() <= cell_scale * (1.0f + 1.0e-4f);
 
-	if (unit_sphere != nullptr && uniform_cell_scale)
+	if (uniform_cell_scale)
 	{
-		// ---- 游程合并路径：沿 X 连续、体素值相同的实心格合成一根胶囊 ----
-		Vec3 sphere_scale = Vec3::sReplicate(cell_scale);
+		// ---- 游程合并路径：沿 X 连续、体素值相同的实心格合成一根拉伸盒 ----
+		Vec3 box_scale = Vec3::sReplicate(cell_scale);
 		voxel->sVisitSolidVoxelRunsInBox(local_box, inScale1, voxel_com1,
-			[inShape2, inScale2, inCenterOfMassTransform2, voxel, &inSubShapeIDCreator1, &inSubShapeIDCreator2, &inCollideShapeSettings, &out_collector, &inShapeFilter, unit_sphere, sphere_scale](int inX, int inRunLength, int inY, int inZ, const Mat44 &inFirstCellTransform, Vec3Arg inRunCenter, Vec3Arg inRunAxis)
+			[inShape2, inScale2, inCenterOfMassTransform2, voxel, &inSubShapeIDCreator1, &inSubShapeIDCreator2, &inCollideShapeSettings, &out_collector, &inShapeFilter, unit_box, box_scale](int inX, int inRunLength, int inY, int inZ, const Mat44 &inFirstCellTransform, Vec3Arg inRunCenter, Vec3Arg inRunAxis)
 			{
 				// 首格的 SubShapeID：游程内体素值相同，取材质/法线用首格都是对的
 				SubShapeIDCreator cell_id = voxel->EncodeSubShapeID(inSubShapeIDCreator1, uint(inX), uint(inY), uint(inZ));
 
 				if (inRunLength == 1)
 				{
-					// 单格游程：还是内切球（胶囊的圆柱半高必须 > 0，单格没有"段"）
-					CollisionDispatch::sCollideShapeVsShape(unit_sphere, inShape2, sphere_scale, inScale2, inFirstCellTransform, inCenterOfMassTransform2, cell_id, inSubShapeIDCreator2, inCollideShapeSettings, out_collector, inShapeFilter);
+					// 单格：一个单位盒（拉伸盒半高必须 > 0，单格没有"段"）
+					CollisionDispatch::sCollideShapeVsShape(unit_box, inShape2, box_scale, inScale2, inFirstCellTransform, inCenterOfMassTransform2, cell_id, inSubShapeIDCreator2, inCollideShapeSettings, out_collector, inShapeFilter);
 				}
 				else
 				{
-					// 一根胶囊覆盖整段：局部 Y 轴对齐到游程方向，中心落在游程中点
-					const CapsuleShape *capsule = sGetUnitCapsule(inRunLength);
-					Mat44 capsule_transform = Mat44::sRotationTranslation(Quat::sFromTo(Vec3::sAxisY(), inRunAxis), inRunCenter);
-					CollisionDispatch::sCollideShapeVsShape(capsule, inShape2, sphere_scale, inScale2, capsule_transform, inCenterOfMassTransform2, cell_id, inSubShapeIDCreator2, inCollideShapeSettings, out_collector, inShapeFilter);
+					// 一根拉伸盒覆盖整段：局部 Y 轴对齐到游程方向，中心落在游程中点
+					const BoxShape *stretched_box = sGetUnitStretchedBox(inRunLength);
+					Mat44 box_transform = Mat44::sRotationTranslation(Quat::sFromTo(Vec3::sAxisY(), inRunAxis), inRunCenter);
+					CollisionDispatch::sCollideShapeVsShape(stretched_box, inShape2, box_scale, inScale2, box_transform, inCenterOfMassTransform2, cell_id, inSubShapeIDCreator2, inCollideShapeSettings, out_collector, inShapeFilter);
 				}
 			});
 		return;
 	}
 
+	// 非均匀缩放兜底：每格一个单位盒，交给常规凸-凸通道
 	voxel->sVisitSolidVoxelsInBox(local_box, inScale1, voxel_com1,
-		[inShape2, inScale2, inCenterOfMassTransform2, voxel, &inSubShapeIDCreator1, &inSubShapeIDCreator2, &inCollideShapeSettings, &out_collector, &inShapeFilter, unit_box, unit_sphere](int inX, int inY, int inZ, const Mat44 &inCellTransform, Vec3 inCellScale)
+		[inShape2, inScale2, inCenterOfMassTransform2, voxel, &inSubShapeIDCreator1, &inSubShapeIDCreator2, &inCollideShapeSettings, &out_collector, &inShapeFilter, unit_box](int inX, int inY, int inZ, const Mat44 &inCellTransform, Vec3 inCellScale)
 		{
 			SubShapeIDCreator cell_id = voxel->EncodeSubShapeID(inSubShapeIDCreator1, uint(inX), uint(inY), uint(inZ));
-			if (unit_sphere != nullptr)
-			{
-				// 内切球路径（非均匀缩放时的兜底，同 sCollideConvexVsVoxel 的说明）：每格 1 个点接触
-				Vec3 sphere_scale = Vec3::sReplicate(inCellScale.Abs().ReduceMin());
-				CollisionDispatch::sCollideShapeVsShape(unit_sphere, inShape2, sphere_scale, inScale2, inCellTransform, inCenterOfMassTransform2, cell_id, inSubShapeIDCreator2, inCollideShapeSettings, out_collector, inShapeFilter);
-			}
-			else
-			{
-				CollisionDispatch::sCollideShapeVsShape(unit_box, inShape2, inCellScale, inScale2, inCellTransform, inCenterOfMassTransform2, cell_id, inSubShapeIDCreator2, inCollideShapeSettings, out_collector, inShapeFilter);
-			}
+			CollisionDispatch::sCollideShapeVsShape(unit_box, inShape2, inCellScale, inScale2, inCellTransform, inCenterOfMassTransform2, cell_id, inSubShapeIDCreator2, inCollideShapeSettings, out_collector, inShapeFilter);
 		});
 }
 
