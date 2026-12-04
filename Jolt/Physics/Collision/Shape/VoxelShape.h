@@ -697,8 +697,11 @@ public:
 	/// ★★★ 提前判破的步首注入：inBodies 是「每个 VoxelShape 叶子一条」的 body 运动学快照，
 	/// 由 joltc 在 PhysicsSystem::Update 之前从 BodyManager 收集。建一次开放寻址索引 ⇒
 	/// 窄相位里按叶子指针 O(1) 查；调用后本步的提前判破才启用。
+	/// inForceRebuildHash：快照刚全量重建过时置 true —— 摊平表内存地址可能复用，
+	///   但里面的叶子指针已换，必须重建开放寻址表，否则按叶子查 body 全部落空。
 	static void				sSetStepBodies(const VoxelStepBody *inBodies, uint inCount,
-	                                       const VoxelStepBreakConfig &inConfig);
+	                                       const VoxelStepBreakConfig &inConfig,
+	                                       bool inForceRebuildHash = false);
 	/// ★ 步首零变更路径：本步 body 快照与上一步逐位相同（joltc 检测过）⇒ 表原样沿用，
 	///   只刷判破 config + 清破环记录（不动摊平表 / 不碰哈希表 / 零拷贝）。
 	static void				sSetStepBreakCfgOnly(const VoxelStepBreakConfig &inConfig);
@@ -763,6 +766,11 @@ public:
 	                                                   float *outStrength2, uint32_t *outCells2, uint inCapacity2, uint16_t *outLeafIdx2,
 	                                                   uint *outCount2,
 	                                                   uint32 inWallBodyID = 0, uint32 inPunchBodyID = 0);
+
+	/// Temporary diagnostics: ledger size, total recorded cells, snapshot mask,
+	/// number of claims that could not find both leaves in the snapshot.
+	static void		sDebugGetStepPairState(uint32 *outRecords, uint32 *outTotalCells,
+	                                       uint32 *outLookupFails, uint32 *outMask);
 
 	// 见 Shape::GetMaterial
 	virtual const PhysicsMaterial *	GetMaterial(const SubShapeID &inSubShapeID) const override;

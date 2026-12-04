@@ -1,4 +1,4 @@
-// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
+﻿// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
 // SPDX-FileCopyrightText: 2021 Jorrit Rouwe
 // SPDX-License-Identifier: MIT
 
@@ -8,6 +8,7 @@
 #include <Jolt/Physics/Vehicle/VehicleConstraint.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/CollideShape.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/CylinderShape.h>
@@ -122,6 +123,98 @@ void VehicleCollisionTesterRay::PredictContactProperties(PhysicsSystem &inPhysic
 	}
 }
 
+namespace
+{
+// Sphere/Cylinder 轮胎共用的最近接触收集器：直接用形状在悬挂起点查询，
+// 取与轮胎最近的合法地面点。体素侧走同一套 collide 最近点链，不再逐格 cast。
+class WheelShapeContactCollector final : public CollideShapeCollector
+{
+public:
+						WheelShapeContactCollector(PhysicsSystem &inPhysicsSystem, RVec3Arg inBaseOffset, Vec3Arg inDirection, Vec3Arg inUpDirection, float inCosMaxSlopeAngle, float inRadius, float inWheelRadius, float inHalfWidth, Vec3Arg inAxleDirection, bool inIsCylinder) :
+		mPhysicsSystem(inPhysicsSystem),
+		mBaseOffset(inBaseOffset),
+		mDirection(inDirection),
+		mUpDirection(inUpDirection),
+		mCosMaxSlopeAngle(inCosMaxSlopeAngle),
+		mRadius(inRadius),
+		mWheelRadius(inWheelRadius),
+		mHalfWidth(inHalfWidth),
+		mAxleDirection(inAxleDirection),
+		mIsCylinder(inIsCylinder)
+	{
+	}
+
+	virtual void		AddHit(const CollideShapeResult &inResult) override
+	{
+		if (inResult.GetEarlyOutFraction() >= GetEarlyOutFraction())
+			return;
+
+		BodyLockRead lock(mPhysicsSystem.GetBodyLockInterfaceNoLock(), inResult.mBodyID2);
+		JPH_ASSERT(lock.Succeeded());
+		const Body *body = &lock.GetBody();
+		if (body->IsSensor())
+			return;
+
+		RVec3 contact_position = mBaseOffset + inResult.mContactPointOn2;
+		Vec3 rel = Vec3(contact_position - mBaseOffset);
+		float along = rel.Dot(mDirection);
+
+		// 接触点相对悬挂轴的横向偏移 = 轮子落到该点时的胎面投影点。
+		Vec3 footprint_rel = rel - along * mDirection;
+
+		// 胎面投影必须落在轮胎圆内，否则侧边格子也会成为最近点（轮胎像方块）。
+		// 只用轮轴方向判断宽度，不用整张 GetWheelWorldTransform：那张矩阵含滚动角。
+		if (mIsCylinder)
+		{
+			float axle_offset = footprint_rel.Dot(mAxleDirection);
+			if (axle_offset > mHalfWidth + 1.0e-2f || axle_offset < -mHalfWidth - 1.0e-2f)
+				return;
+			Vec3 radial = footprint_rel - axle_offset * mAxleDirection;
+			if (radial.LengthSq() > Square(mRadius) + 1.0e-4f)
+				return;
+		}
+		else if (footprint_rel.LengthSq() > Square(mRadius) + 1.0e-4f)
+		{
+			return;
+		}
+
+		// 轮胎中心 C = origin + L*d，接触点 P 落在胎面圆上：|P - C| = R。
+		// P - C 的横向分量就是 footprint_rel，其轴向分量 = sqrt(R² - |footprint|²)。
+		// ⇒ L = along - sqrt(...)，法线 n = (C - P)/R 指向轮心。
+		// 法线由轮心几何给出，与命中体素的格面朝向无关：格面上连续，台阶棱上自然倾斜。
+		float axial = sqrt(max(0.0f, Square(mWheelRadius) - footprint_rel.LengthSq()));
+		float suspension_length = along - axial;
+		Vec3 normal = (suspension_length * mDirection - rel) / mWheelRadius;
+		if (normal.Dot(mUpDirection) <= mCosMaxSlopeAngle)
+			return;
+
+		UpdateEarlyOutFraction(inResult.GetEarlyOutFraction());
+		mBody = body;
+		mSubShapeID2 = inResult.mSubShapeID2;
+		mContactPosition = contact_position;
+		mContactNormal = normal;
+		mSuspensionLength = suspension_length;
+	}
+
+	PhysicsSystem &		mPhysicsSystem;
+	RVec3				mBaseOffset;
+	Vec3				mDirection;
+	Vec3				mUpDirection;
+	float				mCosMaxSlopeAngle;
+	float				mRadius;
+	float				mWheelRadius;
+	float				mHalfWidth;
+	Vec3				mAxleDirection;
+	bool				mIsCylinder;
+
+	const Body *		mBody = nullptr;
+	SubShapeID			mSubShapeID2;
+	RVec3				mContactPosition;
+	Vec3				mContactNormal;
+	float				mSuspensionLength = 0.0f;
+};
+}
+
 bool VehicleCollisionTesterCastSphere::Collide(PhysicsSystem &inPhysicsSystem, const VehicleConstraint &inVehicleConstraint, uint inWheelIndex, RVec3Arg inOrigin, Vec3Arg inDirection, const BodyID &inVehicleBodyID, Body *&outBody, SubShapeID &outSubShapeID, RVec3 &outContactPosition, Vec3 &outContactNormal, float &outSuspensionLength) const
 {
 	const DefaultBroadPhaseLayerFilter default_broadphase_layer_filter = inPhysicsSystem.GetDefaultBroadPhaseLayerFilter(mObjectLayer);
@@ -133,76 +226,19 @@ bool VehicleCollisionTesterCastSphere::Collide(PhysicsSystem &inPhysicsSystem, c
 	const IgnoreSingleBodyFilter default_body_filter(inVehicleBodyID);
 	const BodyFilter &body_filter = mBodyFilter != nullptr? *mBodyFilter : default_body_filter;
 
+	const WheelSettings *wheel_settings = inVehicleConstraint.GetWheel(inWheelIndex)->GetSettings();
+	float wheel_radius = wheel_settings->mRadius;
+	float max_separation = wheel_settings->mSuspensionMaxLength + wheel_radius - mRadius;
+
 	SphereShape sphere(mRadius);
 	sphere.SetEmbedded();
 
-	const WheelSettings *wheel_settings = inVehicleConstraint.GetWheel(inWheelIndex)->GetSettings();
-	float wheel_radius = wheel_settings->mRadius;
-	float shape_cast_length = wheel_settings->mSuspensionMaxLength + wheel_radius - mRadius;
-	RShapeCast shape_cast(&sphere, Vec3::sOne(), RMat44::sTranslation(inOrigin), inDirection * shape_cast_length);
+	CollideShapeSettings settings;
+	settings.mMaxSeparationDistance = max_separation;
+	settings.mQueryOnly = true;
 
-	ShapeCastSettings settings;
-	settings.mUseShrunkenShapeAndConvexRadius = true;
-	settings.mReturnDeepestPoint = true;
-
-	class MyCollector : public CastShapeCollector
-	{
-	public:
-							MyCollector(PhysicsSystem &inPhysicsSystem, const RShapeCast &inShapeCast, Vec3Arg inUpDirection, float inCosMaxSlopeAngle) :
-			mPhysicsSystem(inPhysicsSystem),
-			mShapeCast(inShapeCast),
-			mUpDirection(inUpDirection),
-			mCosMaxSlopeAngle(inCosMaxSlopeAngle)
-		{
-		}
-
-		virtual void		AddHit(const ShapeCastResult &inResult) override
-		{
-			// Test if this collision is closer/deeper than the previous one
-			float early_out = inResult.GetEarlyOutFraction();
-			if (early_out < GetEarlyOutFraction())
-			{
-				// Lock the body
-				BodyLockRead lock(mPhysicsSystem.GetBodyLockInterfaceNoLock(), inResult.mBodyID2);
-				JPH_ASSERT(lock.Succeeded()); // When this runs all bodies are locked so this should not fail
-				const Body *body = &lock.GetBody();
-
-				if (body->IsSensor())
-					return;
-
-				// Test that we're not hitting a vertical wall
-				Vec3 normal = -inResult.mPenetrationAxis.Normalized();
-				if (normal.Dot(mUpDirection) > mCosMaxSlopeAngle)
-				{
-					// Update early out fraction to this hit
-					UpdateEarlyOutFraction(early_out);
-
-					// Get the contact properties
-					mBody = body;
-					mSubShapeID2 = inResult.mSubShapeID2;
-					mContactPosition = mShapeCast.mCenterOfMassStart.GetTranslation() + inResult.mContactPointOn2;
-					mContactNormal = normal;
-					mFraction = inResult.mFraction;
-				}
-			}
-		}
-
-		// Configuration
-		PhysicsSystem &		mPhysicsSystem;
-		const RShapeCast &	mShapeCast;
-		Vec3				mUpDirection;
-		float				mCosMaxSlopeAngle;
-
-		// Resulting closest collision
-		const Body *		mBody = nullptr;
-		SubShapeID			mSubShapeID2;
-		RVec3				mContactPosition;
-		Vec3				mContactNormal;
-		float				mFraction;
-	};
-
-	MyCollector collector(inPhysicsSystem, shape_cast, mUp, mCosMaxSlopeAngle);
-	inPhysicsSystem.GetNarrowPhaseQueryNoLock().CastShape(shape_cast, settings, shape_cast.mCenterOfMassStart.GetTranslation(), collector, broadphase_layer_filter, object_layer_filter, body_filter);
+	WheelShapeContactCollector collector(inPhysicsSystem, inOrigin, inDirection, mUp, mCosMaxSlopeAngle, mRadius, wheel_radius, 0.0f, Vec3::sZero(), false);
+	inPhysicsSystem.GetNarrowPhaseQueryNoLock().CollideShape(&sphere, Vec3::sOne(), RMat44::sTranslation(inOrigin), settings, inOrigin, collector, broadphase_layer_filter, object_layer_filter, body_filter);
 	if (collector.mBody == nullptr)
 		return false;
 
@@ -210,7 +246,7 @@ bool VehicleCollisionTesterCastSphere::Collide(PhysicsSystem &inPhysicsSystem, c
 	outSubShapeID = collector.mSubShapeID2;
 	outContactPosition = collector.mContactPosition;
 	outContactNormal = collector.mContactNormal;
-	outSuspensionLength = max(0.0f, shape_cast_length * collector.mFraction + mRadius - wheel_radius);
+	outSuspensionLength = Clamp(collector.mSuspensionLength, 0.0f, wheel_settings->mSuspensionMaxLength);
 
 	return true;
 }
@@ -250,72 +286,23 @@ bool VehicleCollisionTesterCastCylinder::Collide(PhysicsSystem &inPhysicsSystem,
 	const BodyFilter &body_filter = mBodyFilter != nullptr? *mBodyFilter : default_body_filter;
 
 	const WheelSettings *wheel_settings = inVehicleConstraint.GetWheel(inWheelIndex)->GetSettings();
-	float max_suspension_length = wheel_settings->mSuspensionMaxLength;
 
 	// Get the wheel transform given that the cylinder rotates around the Y axis
-	RMat44 shape_cast_start = inVehicleConstraint.GetWheelWorldTransform(inWheelIndex, Vec3::sAxisY(), Vec3::sAxisX());
-	shape_cast_start.SetTranslation(inOrigin);
+	RMat44 shape_transform = inVehicleConstraint.GetWheelWorldTransform(inWheelIndex, Vec3::sAxisY(), Vec3::sAxisX());
+	shape_transform.SetTranslation(inOrigin);
 
 	// Construct a cylinder with the dimensions of the wheel
 	float wheel_half_width = 0.5f * wheel_settings->mWidth;
 	CylinderShape cylinder(wheel_half_width, wheel_settings->mRadius, min(wheel_half_width, wheel_settings->mRadius) * mConvexRadiusFraction);
 	cylinder.SetEmbedded();
 
-	RShapeCast shape_cast(&cylinder, Vec3::sOne(), shape_cast_start, inDirection * max_suspension_length);
+	CollideShapeSettings settings;
+	settings.mMaxSeparationDistance = wheel_settings->mSuspensionMaxLength;
+	settings.mQueryOnly = true;
 
-	ShapeCastSettings settings;
-	settings.mUseShrunkenShapeAndConvexRadius = true;
-	settings.mReturnDeepestPoint = true;
-
-	class MyCollector : public CastShapeCollector
-	{
-	public:
-							MyCollector(PhysicsSystem &inPhysicsSystem, const RShapeCast &inShapeCast) :
-			mPhysicsSystem(inPhysicsSystem),
-			mShapeCast(inShapeCast)
-		{
-		}
-
-		virtual void		AddHit(const ShapeCastResult &inResult) override
-		{
-			// Test if this collision is closer/deeper than the previous one
-			float early_out = inResult.GetEarlyOutFraction();
-			if (early_out < GetEarlyOutFraction())
-			{
-				// Lock the body
-				BodyLockRead lock(mPhysicsSystem.GetBodyLockInterfaceNoLock(), inResult.mBodyID2);
-				JPH_ASSERT(lock.Succeeded()); // When this runs all bodies are locked so this should not fail
-				const Body *body = &lock.GetBody();
-
-				if (body->IsSensor())
-					return;
-
-				// Update early out fraction to this hit
-				UpdateEarlyOutFraction(early_out);
-
-				// Get the contact properties
-				mBody = body;
-				mSubShapeID2 = inResult.mSubShapeID2;
-				mContactPosition = mShapeCast.mCenterOfMassStart.GetTranslation() + inResult.mContactPointOn2;
-				mContactNormal = -inResult.mPenetrationAxis.Normalized();
-				mFraction = inResult.mFraction;
-			}
-		}
-
-		// Configuration
-		PhysicsSystem &		mPhysicsSystem;
-		const RShapeCast &	mShapeCast;
-
-		// Resulting closest collision
-		const Body *		mBody = nullptr;
-		SubShapeID			mSubShapeID2;
-		RVec3				mContactPosition;
-		Vec3				mContactNormal;
-		float				mFraction;
-	};
-
-	MyCollector collector(inPhysicsSystem, shape_cast);
-	inPhysicsSystem.GetNarrowPhaseQueryNoLock().CastShape(shape_cast, settings, shape_cast.mCenterOfMassStart.GetTranslation(), collector, broadphase_layer_filter, object_layer_filter, body_filter);
+	Vec3 axle_direction = shape_transform.Multiply3x3(Vec3::sAxisY());
+	WheelShapeContactCollector collector(inPhysicsSystem, inOrigin, inDirection, mUp, mCosMaxSlopeAngle, wheel_settings->mRadius, wheel_settings->mRadius, wheel_half_width, axle_direction, true);
+	inPhysicsSystem.GetNarrowPhaseQueryNoLock().CollideShape(&cylinder, Vec3::sOne(), shape_transform, settings, inOrigin, collector, broadphase_layer_filter, object_layer_filter, body_filter);
 	if (collector.mBody == nullptr)
 		return false;
 
@@ -323,7 +310,7 @@ bool VehicleCollisionTesterCastCylinder::Collide(PhysicsSystem &inPhysicsSystem,
 	outSubShapeID = collector.mSubShapeID2;
 	outContactPosition = collector.mContactPosition;
 	outContactNormal = collector.mContactNormal;
-	outSuspensionLength = max_suspension_length * collector.mFraction;
+	outSuspensionLength = Clamp(collector.mSuspensionLength, 0.0f, wheel_settings->mSuspensionMaxLength);
 
 	return true;
 }

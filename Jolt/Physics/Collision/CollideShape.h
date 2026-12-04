@@ -101,6 +101,9 @@ public:
 
 	/// How backfacing triangles should be treated
 	EBackFaceMode				mBackFaceMode				= EBackFaceMode::IgnoreBackFaces;
+
+	/// Query-only contact lookup (e.g. wheel suspension): do not record voxel destruction state.
+	bool						mQueryOnly					= false;
 };
 
 JPH_NAMESPACE_END

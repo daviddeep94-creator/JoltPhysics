@@ -409,14 +409,16 @@ bool VoxelShape::sConsumeStepBreakVerdict()
 }
 
 void VoxelShape::sSetStepBodies(const VoxelStepBody *inBodies, uint inCount,
-                                const VoxelStepBreakConfig &inConfig)
+                                const VoxelStepBreakConfig &inConfig, bool inForceRebuildHash)
 {
 	sStepBreakCfg = inConfig;
 
 	// ★ 快速路径（2026-11-14）：调用方（joltc 的快照缓存）传来同一块摊平表时，
 	//   叶子集合与顺序都没变 ⇒ 哈希表沿用，只把刷过速度的最新值拷进来
 	//   （1.5 万条 ≈ 1MB memcpy，远便宜于「清零 3 万槽 + 重建插表」）。
-	if (inBodies != nullptr && inCount > 0
+	//   ★★ 快照全量重建时向量 clear+push 可能复用同一块地址，但叶子指针已全换 ⇒
+	//      必须由调用方置 inForceRebuildHash，否则哈希表仍指向旧叶子（链失败=条数）。
+	if (!inForceRebuildHash && inBodies != nullptr && inCount > 0
 		&& inBodies == sLastEntryData && inCount == sLastEntryCount)
 	{
 		sStepBodies.assign(inBodies, inBodies + inCount);
@@ -793,6 +795,7 @@ static uint64	sClaimChainKey[sClaimIdxSlots];			// (loBodyID << 32) | hiBodyID
 static uint32	sClaimChainHead[sClaimIdxSlots];
 static uint32	sClaimChainGen[sClaimIdxSlots];
 static uint32	sClaimChainGenCur = 1;
+static uint32	sDebugClaimLookupFails = 0;
 
 static inline uint32 sClaimHash(uint64 inLo, uint64 inHi)
 {
@@ -843,7 +846,10 @@ static inline void sClaimIdxInsert(StepPairRecord &inRecord, uint32 inIndex, con
 	const VoxelStepBody *b1 = sStepBodyLookup(inShape1);
 	const VoxelStepBody *b2 = sStepBodyLookup(inShape2);
 	if (b1 == nullptr || b2 == nullptr)
+	{
+		++sDebugClaimLookupFails;						// 诊断：叶子不在快照里 ⇒ 记录不进 bodyID 链
 		return;											// 非体素侧叶子：快路径本来也跳过这种记录
+	}
 	// ★ 探测起点也必须用无序化后的 (lo, hi)：hash 不是对称函数，插入/查询两侧各算各的
 	//   就会探到不同的链（对拍第 3 遍"对调窄相位方向"抓的）。
 	const uint32 bidLo = std::min(b1->mBodyID, b2->mBodyID);
@@ -962,6 +968,7 @@ void VoxelShape::sBeginStepPairs()
 
 	lock_guard<mutex> lock(sStepPairMutex);
 	sStepPairRecordCount = 0;
+	sDebugClaimLookupFails = 0;
 	// ★ 两张 O(1) 索引换代数 = 全表作废（免清表，见 sStepPairClaim 的注释）
 	if (++sClaimIdxGenCur == 0)
 		sClaimIdxGenCur = 1;
@@ -972,6 +979,23 @@ void VoxelShape::sBeginStepPairs()
 	// ★ 每步清空「整对 body 跨子 shape 累加器」，避免上一帧的强度残留在这一帧误判。
 	for (uint i = 0; i < sStrengthShards; ++i)
 		sThisStepStrength[i].clear();
+}
+
+void VoxelShape::sDebugGetStepPairState(uint32 *outRecords, uint32 *outTotalCells,
+                                        uint32 *outLookupFails, uint32 *outMask)
+{
+	lock_guard<mutex> lock(sStepPairMutex);
+	if (outRecords != nullptr)
+		*outRecords = sStepPairRecordCount;
+	uint32 total = 0;
+	for (uint i = 0; i < sStepPairRecordCount; ++i)
+		total += sStepPairRecords[i].mCount1 + sStepPairRecords[i].mCount2;
+	if (outTotalCells != nullptr)
+		*outTotalCells = total;
+	if (outLookupFails != nullptr)
+		*outLookupFails = sDebugClaimLookupFails;
+	if (outMask != nullptr)
+		*outMask = sStepBodyMask;
 }
 
 uint VoxelShape::sGetStepPairData(const void *inVoxelShape, const void *inOtherShape,
@@ -4395,7 +4419,8 @@ void VoxelShape::sCollideConvexVsVoxel(const Shape *inShape1, const Shape *inSha
 
 	// ★★★ 撞击破坏：这一趟逐格碰撞的材质强度累加（体素在 shape2 侧）——
 	//   记进按形状对占位的记录，OnContactAdded / 步进后按形状指针查读。
-	StepPairRecord *pair_record = sStepPairClaim(inShape1, inShape2);
+	//   轮胎悬挂这类纯查询不记账，避免临时形状污染形状对表。
+	StepPairRecord *pair_record = inCollideShapeSettings.mQueryOnly ? nullptr : sStepPairClaim(inShape1, inShape2);
 	VoxelStrengthSumCollector strength_collector(ioCollector, nullptr, voxel, pair_record);
 	CollideShapeCollector &out_collector = strength_collector;
 
