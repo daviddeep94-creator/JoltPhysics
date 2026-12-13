@@ -58,7 +58,6 @@ struct VoxelStepBreakConfig
 	uint8	mStrengthGate = 1;			// 0 = 跳过「冲量 > Σ承压」判据
 	uint8	mAllowDebrisToBreak = 0;
 	uint8	mEnabled = 0;				// 总开关（EnableBreak / 破坏系统未启用时置 0）
-	uint8	mForceFullNarrow = 0;		// 上一步判破但挖到 0 格 ⇒ 本步强制走完整窄相位
 };
 
 /// 一条「本步已判破」记录。破帧不产出接触流形，C# 步后扫这张表补成 PairEvent，
@@ -82,6 +81,16 @@ struct VoxelStepBreakRecord
 	uint8			mBreak2 = 0;
 	uint8			mKind1 = 0;
 	uint8			mKind2 = 0;
+	// ★ 判破同一步就把该 body 对的格号抄进来（见 sFillBreakRecordCells）：
+	//   格号本来就是这次窄相位逐格遍历算出来的，抄一遍 = 一次 memcpy，
+	//   省掉读侧「按 body 对反查 leaf pair 表」那层间接（查不到就整对丢格）。
+	//   偏移是 native 池内下标，C# 按 (off, cnt) 直接切数组。
+	float			mStrengthA = 0.0f;		// A（= mBodyID1 侧）Σ承压
+	float			mStrengthB = 0.0f;
+	uint32			mCellOffA = 0;
+	uint32			mCellCntA = 0;
+	uint32			mCellOffB = 0;
+	uint32			mCellCntB = 0;
 };
 
 /// 构造 VoxelShape 的设置对象（"未烹调"的体素形状描述）。
@@ -238,13 +247,20 @@ public:
 		return (inX >> cSubChunkShift) + (inY >> cSubChunkShift) * mTexelsX + (inZ >> cSubChunkShift) * mTexelPlane;
 	}
 
+	/// ★ 按 texel 下标读占用字的**唯一入口**（全形状读路径都收敛到这里）。
+	///   inIdx 必须在 [0, mTexelsX*mTexelsY*ceil(mSizeZ/4)) 内（调用方保证，与 GetTexelIndex 同源）。
+	inline uint64			GetWordAt(int inIdx) const
+	{
+		return mOccupancy[inIdx];
+	}
+
 	/// 读取格 (x, y, z) 所在的整个 64 位字（= 它的 4x4x4 子块）。越界一律返回 0（= 视为空）。
 	/// 遍历时用它一次拿到 64 格的占用情况，比逐格 IsSolid 便宜得多。
 	inline uint64			GetWord(int inX, int inY, int inZ) const
 	{
 		if (inX < 0 || inX >= mSizeX || inY < 0 || inY >= mSizeY || inZ < 0 || inZ >= mSizeZ)
 			return 0;
-		return mOccupancy[GetTexelIndex(inX, inY, inZ)];
+		return GetWordAt(GetTexelIndex(inX, inY, inZ));
 	}
 
 	/// 该格是否为实心（越界一律视为空）
@@ -733,7 +749,7 @@ public:
 	///   2 = 几何趟（只产接触几何，记账已在记账趟做完，不重复做）。
 	///   thread_local：两趟必须在**同一线程**跑完（PhysicsSystem::ProcessBodyPair 内不跨线程）。
 	static void				sSetSweepMode(int inMode);
-	/// 本步的提前判破是否启用（总开关 / 快照齐备 / 未被强制走完整窄相位）。
+	/// 本步的提前判破是否启用（总开关 / 快照齐备）。
 	static bool				sIsStepBreakEnabled();
 
 	/// ★★★ body 对级统一判破：**所有 leaf pair 的 Σ 都累加完之后**，对整个 body 对判**一次**。
@@ -742,6 +758,9 @@ public:
 	///   逐 leaf pair 求和会把冲量放大 N 倍）。
 	///   返回 true = 这一对已判破 ⇒ 接触落地前丢弃整对的流形（求解器不参与）。
 	static bool				sTryBreakBodyPair(uint32 inBodyID1, uint32 inBodyID2);
+	/// ★ 判破同一步把该 body 对的格号（+两侧 Σ承压）抄进破记录（定义在 sStepPairClaim 之后）。
+	///   判破那一刻这次窄相位已经跑完、这一对的 leaf pair 记录全部写完 ⇒ 读到的是完整值。
+	static void				sFillBreakRecordCells(VoxelStepBreakRecord &ioRecord);
 	/// ★ 单趟窄相位：判破结论从 body 对回调传给接触落地点的线程内通道。
 	///   写 = 窄相位跑完后写结论；读 = PhysicsSystem 落地接触前消费（破则不落地）。
 	static void				sSetStepBreakVerdict(bool inBroken);
