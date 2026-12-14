@@ -8003,4 +8003,227 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 		run(0, 2, true, "解析球/平地");		// 对照：排除地面阶梯与求解器
 	}
 
+	//////////////////////////////////////////////////////////////////////////////////////////
+	// 跨 Play 确定性：同一场景在**同一个进程里连续重建 N 轮**（每轮全新 PhysicsSystem + 全新
+	// VoxelShape + 同一建体顺序），逐帧比对状态哈希。等价于「同一台机器反复进 Play」：
+	// 每轮的 BodyID / 建体顺序完全相同，唯一会跨轮残留的是进程内静态状态（VoxelShape 的记录表、
+	// 哈希槽、去重代数 …；Unity 里 joltc.dll 也不随 Play 卸载），跨进程的地址差异（ASLR / 堆布局）
+	// 则靠多次运行本用例比对覆盖。
+	//   · 各轮哈希全同 ⇒ 引擎侧确定，跨 Play 分叉只能来自输入侧；
+	//   · 第 2 轮起与第 1 轮不同 ⇒ 静态状态残留就改变结果，正好是「同一 Play 内一致、换 Play 不一致」。
+	//////////////////////////////////////////////////////////////////////////////////////////
+	TEST_CASE("VoxelShapeCrossPlayRepeat")
+	{
+		constexpr int	cBallCells = 64;
+		constexpr float cRadius = 2.0f;
+		constexpr float cSpeed = 2.0f;						// 2 m/s ⇒ ω = v/r = 1 rad/s
+		constexpr int	cFloorXZ = 320, cFloorY = 24, cBaseCells = 16;
+		constexpr int	cSteps = 360, cRounds = 6;			// 6 s ⇒ 走 12 m（地面 ±10 m 内）
+		constexpr float cBaseTopLocal = cBaseCells * cVoxelSize - 0.5f * cFloorY * cVoxelSize;
+
+		struct Round { uint64 mHash; Real mX, mY, mMargin, mVy; uint32 mBody; };
+
+		// 一轮 = 全新世界：建体顺序与初始状态逐轮相同，只有进程内静态状态是残留的
+		auto run_round = [&](int inThreads, std::vector<uint64> &outPerStep) -> Round
+		{
+			VoxelObject floor(cFloorXZ, cFloorY, cFloorXZ, cVoxelSize), ball(cBallCells, cBallCells, cBallCells, cVoxelSize);
+			for (int z = 0; z < cFloorXZ; ++z)
+				for (int y = 0; y < cBaseCells; ++y)
+					for (int x = 0; x < cFloorXZ; ++x)
+						floor.Cell(x, y, z) = 1;
+			floor.Update();
+			sMakeSphere(ball, cRadius);
+
+			PhysicsTestContext c(1.0f / 60.0f, 1, inThreads, 1024, 8192, 4096);
+			c.CreateBody(BodyCreationSettings(floor.mShape, RVec3(0, -cBaseTopLocal, 0), Quat::sIdentity(), EMotionType::Static, Layers::NON_MOVING), EActivation::DontActivate);
+			BodyInterface &bi = c.GetBodyInterface();
+			BodyID id = bi.CreateAndAddBody(BodyCreationSettings(ball.mShape, RVec3(-3.5, float(cRadius), 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING), EActivation::Activate);
+			bi.SetLinearVelocity(id, Vec3(cSpeed, 0, 0));
+			bi.SetAngularVelocity(id, Vec3(0, 0, -cSpeed / cRadius));
+
+			outPerStep.clear();
+			outPerStep.reserve(cSteps);
+			uint64 h = 1469598103934665603ull;
+			Real ymin = 1.0e9, ymax = -1.0e9;
+			for (int i = 0; i < cSteps; ++i)
+			{
+				c.SimulateSingleStep();
+				RVec3 p = bi.GetPosition(id);
+				Quat r = bi.GetRotation(id);
+				Vec3 v = bi.GetLinearVelocity(id);
+				Vec3 w = bi.GetAngularVelocity(id);
+				ymin = min(ymin, p.GetY());
+				ymax = max(ymax, p.GetY());
+				// 状态原始字节（Real 精度，不用 float 截断，否则小的分叉会被掩盖）
+				Real f[13] = { p.GetX(), p.GetY(), p.GetZ(), r.GetX(), r.GetY(), r.GetZ(), r.GetW(),
+					v.GetX(), v.GetY(), v.GetZ(), w.GetX(), w.GetY(), w.GetZ() };
+				const unsigned char *b = reinterpret_cast<const unsigned char *>(f);
+				for (size_t k = 0; k < sizeof(f); ++k)
+				{
+					h ^= b[k];
+					h *= 1099511628211ull;
+				}
+				outPerStep.push_back(h);
+			}
+			return { h, bi.GetPosition(id).GetX(), bi.GetPosition(id).GetY(), ymax - ymin, bi.GetLinearVelocity(id).GetY(),
+				id.GetIndexAndSequenceNumber() };
+		};
+
+		for (int threads : { 0, 8 })
+		{
+			std::vector<std::vector<uint64>> per(cRounds);
+			std::vector<Round> res(cRounds);
+			for (int round = 0; round < cRounds; ++round)
+				res[round] = run_round(threads, per[round]);
+
+			Trace("=== CROSS-PLAY threads=%d rounds=%d steps=%d ===", threads, cRounds, cSteps);
+			for (int round = 0; round < cRounds; ++round)
+			{
+				int first = -1;
+				for (int i = 0; i < cSteps && first < 0; ++i)
+					if (per[round][i] != per[0][i])
+						first = i;
+				Trace("round %d: body %u hash 0x%016llx 末 x %+.7f y %+.7f vy %+.7f 起伏 %.7f | %s",
+					round, res[round].mBody, (unsigned long long)res[round].mHash,
+					double(res[round].mX), double(res[round].mY), double(res[round].mVy), double(res[round].mMargin),
+					first < 0? "与 round0 逐帧相同" : "与 round0 分叉");
+				if (first >= 0)
+					Trace("    → 首帧分歧 步 %d：round0 0x%016llx vs round%d 0x%016llx",
+						first, (unsigned long long)per[0][first], round, (unsigned long long)per[round][first]);
+			}
+
+			int same = 0;
+			for (int round = 1; round < cRounds; ++round)
+				same += per[round].back() == per[0].back() ? 1 : 0;
+			Trace("汇总 threads=%d：%d/%d 轮与 round0 逐帧逐位相同", threads, same, cRounds - 1);
+			CHECK(res[0].mMargin > 0.0f);				// 球确实在地上滚（不是悬空/穿透落地）
+			CHECK(same == cRounds - 1);					// 重建世界不许改变结果
+		}
+
+		// ---- 场景 B：贴现场的多区块 / 多刚体 ------------------------------------------------------------------
+		// 地形拼成 8x8 个 16³ 静态区块（64 个刚体，跨缝 SetBorderContinues），1 颗 64³ 体素球在地上滚，
+		// 另有 4 个 16³ 体素方块从 1~4 m 高落下（互相撞、和球撞）。覆盖多 island / 接触排序 / broadphase 分支。
+		constexpr int	cChunk = 16, cGrid = 8, cSolid = 8;	// 8x8 区块 = 8 m × 8 m，每块底部 8 层实心
+		constexpr int	cStepsB = 180;						// 3 s ⇒ 球走 6 m（地面 ±4 m 内）
+		constexpr int	cCubes = 4;
+
+		auto run_round_b = [&](int inThreads, Real inBallY, std::vector<uint64> &outPerStep) -> Round
+		{
+			std::vector<VoxelObject *> chunks;
+			chunks.reserve(cGrid * cGrid);
+			for (int cz = 0; cz < cGrid; ++cz)
+				for (int cx = 0; cx < cGrid; ++cx)
+				{
+					VoxelObject *o = new VoxelObject(cChunk, cChunk, cChunk, cVoxelSize);
+					for (int z = 0; z < cChunk; ++z)
+						for (int y = 0; y < cSolid; ++y)
+							for (int x = 0; x < cChunk; ++x)
+								o->Cell(x, y, z) = 1;
+					o->Update();
+					const_cast<VoxelShape *>(static_cast<const VoxelShape *>(o->mShape.GetPtr()))->SetBorderContinues(true);
+					chunks.push_back(o);
+				}
+
+			VoxelObject ball(cBallCells, cBallCells, cBallCells, cVoxelSize);
+			sMakeSphere(ball, cRadius);
+
+			PhysicsTestContext c(1.0f / 60.0f, 1, inThreads, 1024, 8192, 4096);
+			for (int cz = 0; cz < cGrid; ++cz)
+				for (int cx = 0; cx < cGrid; ++cx)
+				{
+					// 区块局部顶面在 y = 0（前 8 层实心），横向按 (cx,cz) 平铺
+					RVec3 p(Real(cx - cGrid / 2) + Real(0.5), Real(0), Real(cz - cGrid / 2) + Real(0.5));
+					c.CreateBody(BodyCreationSettings(chunks[cz * cGrid + cx]->mShape, p, Quat::sIdentity(), EMotionType::Static, Layers::NON_MOVING), EActivation::DontActivate);
+				}
+
+			BodyInterface &bi = c.GetBodyInterface();
+			std::vector<BodyID> dyn;
+			BodyID ballId = bi.CreateAndAddBody(BodyCreationSettings(ball.mShape, RVec3(Real(-3.0), inBallY, Real(0)), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING), EActivation::Activate);
+			bi.SetLinearVelocity(ballId, Vec3(cSpeed, 0, 0));
+			bi.SetAngularVelocity(ballId, Vec3(0, 0, -cSpeed / cRadius));
+			dyn.push_back(ballId);
+
+			static const float cCubePos[][3] = { { -2.5f, 3.0f, 1.5f }, { -1.0f, 3.5f, -1.5f }, { 1.0f, 4.0f, 1.0f }, { 2.5f, 3.2f, -1.0f } };
+			for (int i = 0; i < cCubes; ++i)
+			{
+				VoxelObject *cube = new VoxelObject(cChunk, cChunk, cChunk, cVoxelSize);
+				sMakeCube(*cube);
+				chunks.push_back(cube);					// 靠 chunks 持有生命周期，与地形块一起释放
+				dyn.push_back(bi.CreateAndAddBody(BodyCreationSettings(cube->mShape, RVec3(cCubePos[i][0], cCubePos[i][1], cCubePos[i][2]), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING), EActivation::Activate));
+			}
+
+			outPerStep.clear();
+			outPerStep.reserve(cStepsB);
+			uint64 h = 1469598103934665603ull;
+			Real ymin = 1.0e9, ymax = -1.0e9;
+			for (int i = 0; i < cStepsB; ++i)
+			{
+				c.SimulateSingleStep();
+				for (BodyID id : dyn)
+				{
+					RVec3 p = bi.GetPosition(id);
+					Quat r = bi.GetRotation(id);
+					Vec3 v = bi.GetLinearVelocity(id);
+					Vec3 w = bi.GetAngularVelocity(id);
+					Real f[13] = { p.GetX(), p.GetY(), p.GetZ(), r.GetX(), r.GetY(), r.GetZ(), r.GetW(),
+						v.GetX(), v.GetY(), v.GetZ(), w.GetX(), w.GetY(), w.GetZ() };
+					const unsigned char *b = reinterpret_cast<const unsigned char *>(f);
+					for (size_t k = 0; k < sizeof(f); ++k)
+					{
+						h ^= b[k];
+						h *= 1099511628211ull;
+					}
+				}
+				Real by = bi.GetPosition(ballId).GetY();
+				ymin = min(ymin, by);
+				ymax = max(ymax, by);
+				outPerStep.push_back(h);
+			}
+			for (VoxelObject *o : chunks)
+				delete o;
+
+			RVec3 bp = bi.GetPosition(ballId);
+			return { h, bp.GetX(), bp.GetY(), ymax - ymin, bi.GetLinearVelocity(ballId).GetY(), ballId.GetIndexAndSequenceNumber() };
+		};
+
+		for (int threads : { 0, 8 })
+		{
+			std::vector<std::vector<uint64>> per(cRounds);
+			std::vector<Round> res(cRounds);
+			for (int round = 0; round < cRounds; ++round)
+				res[round] = run_round_b(threads, Real(cRadius), per[round]);
+
+			Trace("=== CROSS-PLAY-B 多区块64体 threads=%d rounds=%d steps=%d ===", threads, cRounds, cStepsB);
+			for (int round = 0; round < cRounds; ++round)
+			{
+				int first = -1;
+				for (int i = 0; i < cStepsB && first < 0; ++i)
+					if (per[round][i] != per[0][i])
+						first = i;
+				Trace("round %d: body %u hash 0x%016llx 末 x %+.7f y %+.7f vy %+.7f 起伏 %.7f | %s",
+					round, res[round].mBody, (unsigned long long)res[round].mHash,
+					double(res[round].mX), double(res[round].mY), double(res[round].mVy), double(res[round].mMargin),
+					first < 0? "与 round0 逐帧相同" : "与 round0 分叉");
+				if (first >= 0)
+					Trace("    → 首帧分歧 步 %d：round0 0x%016llx vs round%d 0x%016llx",
+						first, (unsigned long long)per[0][first], round, (unsigned long long)per[round][first]);
+			}
+			int same = 0;
+			for (int round = 1; round < cRounds; ++round)
+				same += per[round].back() == per[0].back() ? 1 : 0;
+			Trace("汇总 B threads=%d：%d/%d 轮与 round0 逐帧逐位相同", threads, same, cRounds - 1);
+			CHECK(same == cRounds - 1);
+		}
+
+		// ---- 输入敏感度：初始高度只差 1 ULP 时，3 s 后被放大多少（解释「输入差一点点 → 结果换一种」）----
+		{
+			std::vector<uint64> a, b;
+			Real y0 = Real(cRadius), y1 = std::nextafter(y0, Real(3));
+			Round ra = run_round_b(0, y0, a), rb = run_round_b(0, y1, b);
+			Trace("=== 敏感度：初始 y 差 %.3e m（1 ULP）→ 3 s 后末 x 差 %.3e m（放大 %.0f×），末态哈希%s ===",
+				double(y1 - y0), double(rb.mX - ra.mX), double((rb.mX - ra.mX) / (y1 - y0)),
+				ra.mHash == rb.mHash? "相同" : "不同");
+		}
+	}
+
 }
