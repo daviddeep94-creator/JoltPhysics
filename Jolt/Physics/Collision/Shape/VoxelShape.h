@@ -868,14 +868,9 @@ public:
 	/// 记录缓冲是 std::vector、按需增长（clear 保容量）⇒ 只在真的需要时才占内存。
 	static int				sMaxCellsPerSide;
 
-	/// 块抽样门槛（遍历侧重叠区间格数 ≥ 该值才走块路径）。默认 1024；
-	/// ★ 运行时可调**只给单元测试做 A/B**（1<<60 = 强制逐格），游戏侧不要改。
-	static long long		sBlockSampleMinVolume;
-
-	/// ★ 记账聚合开关（**只给单元测试 A/B**，默认 false = 逐格记账，与线上逐位一致）。
-	/// true ⇒ 两侧的格号记录都按 2^sRecordBlockShift 对齐到"块角"（同一块只记 1 条）。
-	/// 用途：量"把记账粒度从格抬到块"到底能省多少窄相位时间 —— 上一轮只放大遍历块宽、
-	/// 记账仍逐格，所以记账条数一格没变、性能一点没动（57892 条无论块宽多少都恒定）。
+	/// ★ 记账聚合开关（**默认 true = 4³ 块级记账**，线上就用这一档；false = 旧逐格记账，只给单测 A/B）。
+	/// true ⇒ 记账走 `carve_separate` 独立 4³ 通路（一次 GetWord 判整块、每块写 1 条带 bit31 的块号），
+	/// 与接触几何零耦合（接触恒逐格，见 2026-12-14 删除块抽样）。
 	static bool				sRecordBlockAgg;
 	static int				sRecordBlockShift;		// 2 = 4×4×4 = 64 格 / 3 = 8×8×8 = 512 格
 
@@ -1051,7 +1046,9 @@ public:
 	///   [0]/[1] = 全局轴分支（n4==8 整格埋住），up/down
 	///   [2]/[3] = 纯整面（n4==4 快速路径）
 	///   [4]/[5] = 加权混合
-	static atomic<uint32_t>	sDiagBranch[8];
+	///   [6] = n4==8 的格对数，[7] = n4==0 的格对数
+	///   [8] = 所有接触 |normal.y| 的累加（×1000 取整），[9] = |normal.y| < 0.5 的条数（近水平法线）
+	static atomic<uint64>	sDiagBranch[10];
 	/// 上面计数的总开关（默认关：开着会在热路上每接触一次原子加）
 	static bool				sDiagBranchEnabled;
 

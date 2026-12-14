@@ -934,12 +934,15 @@ TEST_SUITE("VoxelShapeTests")
 				CHECK(rest_y[1][i] > 8.0f * cell);		// per-pair center line: stays seated on the cone
 				CHECK(rest_y[2][i] > 8.0f * cell);		// 2x2x2 neighborhood classify: stays seated on the cone
 			}
-			// Mode 0 (whole-grid SAT axis) used to push the donut off at every offset. The
-			// contact-region axis override (containment configs reselect the axis by the meet-box
-			// thickness) now seats it at moderate offsets too; only the extreme offset 3 still
-			// slides off, which stays the documented residual of the global-axis mode.
-			CHECK(rest_y[0][1] > 8.0f * cell);			// seated (measured y 0.59, up.y 1.000)
-			CHECK(rest_y[0][2] > 8.0f * cell);			// seated (measured y 0.62, up.y 0.970)
+			// Mode 0 (whole-grid SAT axis, overridden by "box center 2 − contact region center"):
+			//   measured with per-cell contact geometry (2026-12-14, block sampling removed):
+			//   offset 0 y 0.5737 / 1 y 0.5662 (seated) / 2 y -30.84 / 3 y -36.65 (slides off).
+			//   The seated offsets 1-2 recorded here before came from the 2x2x2 block sampling: the
+			//   contact-region center was then the centroid of the *block* centers, which happened to
+			//   point the axis up the cone slant. With per-cell centers the axis is the honest one and
+			//   the donut slides off from offset 2 on - the documented residual of the global-axis mode
+			//   (a cone can only push along one direction; mode 2 forms the groove instead).
+			CHECK(rest_y[0][1] > 8.0f * cell);			// seated (measured y 0.5662, up.y 0.968)
 		}
 	}
 
@@ -3737,7 +3740,8 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 					while (j >= 0 && samples[j] > v) { samples[j + 1] = samples[j]; --j; }
 					samples[j + 1] = v;
 				}
-				Trace("%s mode %d：%9.1f us / query（中位 %9.1f，%d hits）", sc.mName, mode, samples[0], samples[cRounds / 2], warm.mCount);			}
+				Trace("%s mode %d：%9.1f us / query（中位 %9.1f，%d hits）", sc.mName, mode, samples[0], samples[cRounds / 2], warm.mCount);
+			}
 		}
 	}
 
@@ -5995,25 +5999,23 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 			}
 		}
 
-		// ---- 第八组：块抽样 A/B（逐格 vs 2x2x2 块）----
+		// ---- 第八组：记账粒度 A/B（逐格记账 vs 4x4x4 块级记账）----
 		//   ★ 用户实测「2026-11-06 改成按块遍历后性能几乎没变化」的定性实验：
 		//     直接量「块抽样相对逐格」省了多少窄相位时间、遍历格/格对探测各是多少。
 		//     若两者时间接近 ⇒ 块抽样只省了接触点，没省遍历与格对探测（这正是它无效的原因）。
 		{
-			struct Row { const char *mName; long long mVol; int mPts; bool mAgg; int mShift; };
+			struct Row { const char *mName; int mPts; bool mAgg; int mShift; };
 			const Row rows[] =
 			{
-				{ "逐格（门槛关）          ", 1LL << 60, 1048576, false, 2 },
-				{ "块 2x2x2 抽样          ", 1024,       1048576, false, 2 },
-				{ "块抽样 + 接触上限 64    ", 1024,       64,      false, 2 },	// 接触成本≈0 ⇒ 剩下的就是纯记账成本
-				{ "块级记账 4x4x4（新）   ", 1024,       1048576, true,  2 },	// ★ 候选侧按 4³ 块推进，块内不逐格
+				{ "逐格记账（基线）        ", 1048576, false, 2 },
+				{ "逐格记账 + 接触上限 64  ", 64,      false, 2 },	// 接触成本≈0 ⇒ 剩下的就是纯记账成本
+				{ "块级记账 4x4x4（新）   ", 1048576, true,  2 },	// ★ 候选侧按 4³ 块推进，块内不逐格
 			};
 			VoxelShape::sMaxCellsPerSide = 262144;
 			int base_hits = -1;
 			for (const Row &r : rows)
 			{
 				VoxelShape::sMaxContactPoints = r.mPts;
-				VoxelShape::sBlockSampleMinVolume = r.mVol;
 				VoxelShape::sRecordBlockAgg = r.mAgg;
 				VoxelShape::sRecordBlockShift = r.mShift;
 				double best = 1.0e9;
@@ -6043,7 +6045,7 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 					r.mName, best, (unsigned long long)bv, (unsigned long long)bs,
 					(unsigned long long)bpr, hits, nB);
 				CHECK(hits > 0);
-				if (base_hits < 0 && r.mVol == 1024 && r.mPts > 1000000 && !r.mAgg)
+				if (base_hits < 0 && r.mPts > 1000000 && !r.mAgg)
 					base_hits = hits;
 				if (r.mAgg && r.mShift == 2)
 				{
@@ -6058,7 +6060,6 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 					Trace("  └ 块级记账：记录 %u 条（全部带块标记 %u），接触点 %d = 基线 %d", nB, tagged, hits, base_hits);
 				}
 			}
-			VoxelShape::sBlockSampleMinVolume = 1024;
 			VoxelShape::sRecordBlockAgg = true;
 			VoxelShape::sRecordBlockShift = 2;
 		}
@@ -6114,18 +6115,16 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 		//     现场档下旧路径很快撞满 8192 条 ⇒ keep_scanning() 提前退出；块级记账只有 ~1100 条
 		//     ⇒ can_record 恒真 ⇒ 反而要扫完整个重叠区。这一组直接量「现场到底省没省」。
 		{
-			struct Row { const char *mName; long long mVol; bool mAgg; };
+			struct Row { const char *mName; bool mAgg; };
 			const Row rows[] =
 			{
-				{ "现场档 逐格（门槛关） ", 1LL << 60, false },
-				{ "现场档 块 2x2x2 旧路径 ", 1024,       false },
-				{ "现场档 块级记账 4x4x4  ", 1024,       true  },
+				{ "现场档 逐格记账        ", false },
+				{ "现场档 块级记账 4x4x4  ", true  },
 			};
 			VoxelShape::sMaxContactPoints = 1024;
 			VoxelShape::sMaxCellsPerSide = 8192;
 			for (const Row &r : rows)
 			{
-				VoxelShape::sBlockSampleMinVolume = r.mVol;
 				VoxelShape::sRecordBlockAgg = r.mAgg;
 				VoxelShape::sRecordBlockShift = 2;
 				double best = 1.0e9;
@@ -6156,7 +6155,6 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 					r.mName, best, (unsigned long long)probes, hits, nB);
 				CHECK(hits > 0);
 			}
-			VoxelShape::sBlockSampleMinVolume = 1024;
 			VoxelShape::sRecordBlockAgg = true;
 		}
 
@@ -7296,15 +7294,15 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 		auto probe = [&](const char *inTag, Vec3Arg inP)
 		{
 			VoxelShape::sDiagBranchEnabled = true;
-			for (int i = 0; i < 8; ++i)
+			for (int i = 0; i < 10; ++i)
 				VoxelShape::sDiagBranch[i].store(0);
 			AllHitCollisionCollector<CollideShapeCollector> collector;
 			sCollide(donut.mShape, Mat44::sIdentity(), ball.mShape, Mat44::sTranslation(inP), settings, collector);
 			VoxelShape::sDiagBranchEnabled = false;
 
-			uint32_t n_global = VoxelShape::sDiagBranch[0].load() + VoxelShape::sDiagBranch[1].load();
-			uint32_t n_face = VoxelShape::sDiagBranch[2].load() + VoxelShape::sDiagBranch[3].load();
-			uint32_t n_local = VoxelShape::sDiagBranch[4].load() + VoxelShape::sDiagBranch[5].load();
+			uint64 n_global = VoxelShape::sDiagBranch[0].load() + VoxelShape::sDiagBranch[1].load();
+			uint64 n_face = VoxelShape::sDiagBranch[2].load() + VoxelShape::sDiagBranch[3].load();
+			uint64 n_local = VoxelShape::sDiagBranch[4].load() + VoxelShape::sDiagBranch[5].load();
 
 			Vec3 nsum = Vec3::sZero();
 			float depth = 0.0f;
@@ -7377,15 +7375,15 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 		auto probe_big = [&](const char *inTag, Vec3Arg inP)
 		{
 			VoxelShape::sDiagBranchEnabled = true;
-			for (int i = 0; i < 8; ++i)
+			for (int i = 0; i < 10; ++i)
 				VoxelShape::sDiagBranch[i].store(0);
 			AllHitCollisionCollector<CollideShapeCollector> collector;
 			sCollide(donut.mShape, Mat44::sIdentity(), big.mShape, Mat44::sTranslation(inP), settings, collector);
 			VoxelShape::sDiagBranchEnabled = false;
 
-			uint32_t n_global = VoxelShape::sDiagBranch[0].load() + VoxelShape::sDiagBranch[1].load();
-			uint32_t n_face = VoxelShape::sDiagBranch[2].load() + VoxelShape::sDiagBranch[3].load();
-			uint32_t n_local = VoxelShape::sDiagBranch[4].load() + VoxelShape::sDiagBranch[5].load();
+			uint64 n_global = VoxelShape::sDiagBranch[0].load() + VoxelShape::sDiagBranch[1].load();
+			uint64 n_face = VoxelShape::sDiagBranch[2].load() + VoxelShape::sDiagBranch[3].load();
+			uint64 n_local = VoxelShape::sDiagBranch[4].load() + VoxelShape::sDiagBranch[5].load();
 
 			Vec3 nsum = Vec3::sZero();
 			float depth = 0.0f;
@@ -7453,7 +7451,7 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 		for (float x : { 0.005f, 0.02f, 0.10f })
 		{
 			VoxelShape::sDiagBranchEnabled = true;
-			for (int i = 0; i < 8; ++i)
+			for (int i = 0; i < 10; ++i)
 				VoxelShape::sDiagBranch[i].store(0);
 			AllHitCollisionCollector<CollideShapeCollector> collector;
 			sCollide(disk.mShape, Mat44::sIdentity(), ball.mShape, Mat44::sTranslation(Vec3(x, 0, 0)), settings, collector);
@@ -7507,7 +7505,7 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 		auto run = [&](Vec3Arg inP, const char *in_tag)
 		{
 			VoxelShape::sDiagBranchEnabled = true;
-			for (int i = 0; i < 8; ++i)
+			for (int i = 0; i < 10; ++i)
 				VoxelShape::sDiagBranch[i].store(0);
 			AllHitCollisionCollector<CollideShapeCollector> collector;
 			sCollide(donut.mShape, Mat44::sIdentity(), ball.mShape, Mat44::sTranslation(inP), settings, collector);
@@ -7903,6 +7901,106 @@ TEST_CASE("VoxelShapeNormalPrimitiveCost")
 		run_box(false, 0.0f);
 		run_box(true, 0.0f);
 		run_box(true, 0.5f);
+	}
+
+	// ============================================================
+	// 体素球滚动起伏：半径 2 m = 32 格 @ 0.0625（与工程里 VxlSphere 同规格）。
+	//
+	// 量的是球心高度起伏与横向窜动：
+	//   y相对半径  —— 稳态窗口内球心 − 半径 的区间；理想球面上滚应恒为 0
+	//   pp         —— 起伏峰峰值
+	//   max|vy|    —— 竖直速度峰值
+	//   max|vz|    —— 横向速度峰值（场景左右对称，非 0 = 接触把球横推了）
+	//   vy变号     —— 起伏次数（≈ 每跨一格一次的阶梯纹波）
+	//   末 vx      —— 2.67 s 后剩余的滚动线速度（初速 2.0）
+	//
+	// 对照项：解析 SphereShape 滚**同一块**体素地面。它把"地面阶梯 + 求解器"这一侧排除，
+	// 剩下的差就只能是球自己的体素阶梯造成的。
+	// ============================================================
+	TEST_CASE("VoxelShapeBallRollRipple")
+	{
+		constexpr int cBallCells = 64;						// 64 格 x 0.0625 = 4 m 网格 ⇒ 半径 32 格
+		constexpr float cRadius = 2.0f;
+		constexpr float cSpeed = 2.0f;						// 2 m/s ⇒ ω = v/r = 1 rad/s
+		constexpr int cFloorY = 24, cBaseCells = 16, cSteps = 180, cSkip = 20;
+
+		VoxelObject ball(cBallCells, cBallCells, cBallCells, cVoxelSize);
+		sMakeSphere(ball, cRadius);
+		RefConst<Shape> sphere = new SphereShape(cRadius);
+
+		const float baseTopLocal = cBaseCells * cVoxelSize - 0.5f * cFloorY * cVoxelSize;
+
+		// inStepCells = 台阶高度（格），0 = 平地；inMode = sNormalMode；inUseSphere = 撞用解析球
+		auto run = [&](int inStepCells, int inMode, bool inUseSphere, const char *inName)
+		{
+			VoxelObject floor(160, cFloorY, 160, cVoxelSize);
+			for (int z = 0; z < floor.mSizeZ; ++z)
+				for (int y = 0; y < cBaseCells; ++y)
+					for (int x = 0; x < floor.mSizeX; ++x)
+						floor.Cell(x, y, z) = 1;
+			for (int z = 0; z < floor.mSizeZ; ++z)
+				for (int y = cBaseCells; y < cBaseCells + inStepCells; ++y)
+					for (int x = 80; x < floor.mSizeX; ++x)
+						floor.Cell(x, y, z) = 1;
+			floor.Update();
+
+			NormalModeScope scope(inMode);
+			for (int b = 0; b < 10; ++b)
+				VoxelShape::sDiagBranch[b].store(0, std::memory_order_relaxed);
+			VoxelShape::sDiagBranchEnabled = true;
+			PhysicsTestContext c(1.0f / 60.0f, 1, 0, 1024, 8192, 4096);
+			c.CreateBody(BodyCreationSettings(floor.mShape, RVec3(0, -baseTopLocal, 0), Quat::sIdentity(), EMotionType::Static, Layers::NON_MOVING), EActivation::DontActivate);
+			BodyInterface &bi = c.GetBodyInterface();
+			BodyID id = bi.CreateAndAddBody(BodyCreationSettings(inUseSphere? sphere : ball.mShape, RVec3(-3.5, cRadius, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING), EActivation::Activate);
+			bi.SetLinearVelocity(id, Vec3(cSpeed, 0, 0));
+			bi.SetAngularVelocity(id, Vec3(0, 0, -cSpeed / cRadius));
+
+			float ymin = 1e9f, ymax = -1e9f, vymax = 0.0f, vzmax = 0.0f;
+			int flips = 0; float prevVy = 0.0f;
+			for (int i = 0; i < cSteps; ++i)
+			{
+				c.SimulateSingleStep();
+				float y = float(bi.GetPosition(id).GetY());
+				Vec3 v = bi.GetLinearVelocity(id);
+				if (i >= cSkip)
+				{
+					ymin = min(ymin, y);
+					ymax = max(ymax, y);
+					vymax = max(vymax, abs(v.GetY()));
+					vzmax = max(vzmax, abs(v.GetZ()));
+					if (prevVy * v.GetY() < 0.0f)
+						++flips;
+				}
+				prevVy = v.GetY();
+			}
+			RVec3 p = bi.GetPosition(id);
+			Vec3 v = bi.GetLinearVelocity(id);
+			uint64 nG = VoxelShape::sDiagBranch[0].load(std::memory_order_relaxed) + VoxelShape::sDiagBranch[1].load(std::memory_order_relaxed);
+			uint64 nF = VoxelShape::sDiagBranch[2].load(std::memory_order_relaxed) + VoxelShape::sDiagBranch[3].load(std::memory_order_relaxed);
+			uint64 nW = VoxelShape::sDiagBranch[4].load(std::memory_order_relaxed) + VoxelShape::sDiagBranch[5].load(std::memory_order_relaxed);
+			uint64 n8 = VoxelShape::sDiagBranch[6].load(std::memory_order_relaxed);
+			uint64 nZero = VoxelShape::sDiagBranch[7].load(std::memory_order_relaxed);
+			uint64 nySum = VoxelShape::sDiagBranch[8].load(std::memory_order_relaxed);
+			uint64 nFlat = VoxelShape::sDiagBranch[9].load(std::memory_order_relaxed);
+			uint64 nAll = nG + nF + nW;
+			Trace("  [br] 接触 %llu：全局轴 %llu (%.1f%%) / 纯面 %llu (%.1f%%) / 邻域 %llu (%.1f%%) | 平均|ny| %.3f | |ny|<0.5 占 %.1f%% | n4=8 格对 %llu, n4=0 格对 %llu",
+				(unsigned long long)nAll,
+				(unsigned long long)nG, nAll? 100.0 * double(nG) / double(nAll) : 0.0,
+				(unsigned long long)nF, nAll? 100.0 * double(nF) / double(nAll) : 0.0,
+				(unsigned long long)nW, nAll? 100.0 * double(nW) / double(nAll) : 0.0,
+				nAll? double(nySum) / (1000.0 * double(nAll)) : 0.0,
+				nAll? 100.0 * double(nFlat) / double(nAll) : 0.0,
+				(unsigned long long)n8, (unsigned long long)nZero);
+			Trace("=== ROLL %-24s mode%d h=%d: y相对半径 [%+.4f, %+.4f] pp %.4f m | max|vy| %.4f | max|vz| %.4f | vy变号 %d | 末 x %+.2f vx %.3f ===",
+				inName, inMode, inStepCells, ymin - cRadius, ymax - cRadius, ymax - ymin, vymax, vzmax, flips,
+				p.GetX(), v.GetX());
+		};
+
+		run(0, 2, false, "体素球/平地");		// 工程实际组合（sNormalMode 默认 2）
+		run(0, 1, false, "体素球/平地");		// 对照：mode 1（逐对格心连线）
+		run(1, 2, false, "体素球/1格台");		// 滚过 1 格台阶
+		run(4, 2, false, "体素球/4格台");		// 滚过 4 格台阶
+		run(0, 2, true, "解析球/平地");		// 对照：排除地面阶梯与求解器
 	}
 
 }

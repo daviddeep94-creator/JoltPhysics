@@ -69,14 +69,6 @@ static VoxelMaterial sVoxelMaterials[256];
 //   见 sStepPairClaim），4096 条 ≈ 11MB ⇒ 可以放开。
 static constexpr uint sMaxStepPairRecords = 4096;	// 一步内最多多少个形状对
 
-/// ★★★ B 方案「块抽样」的门槛（2026-11-06）：遍历侧重叠区间（range）的格数 ≥ 该值时，
-///   本次查询的接触**和记账**都按 2x2x2 块抽样（见 sCollideVoxelGrids 里 block_sample 的说明）。
-///   小重叠（静止方块 ~100 格、角色脚下查询）保持原来的逐格路径**逐位不变**；
-///   大重叠（深嵌球、碎块撞击，每对几千~几万格）才切块路径 —— 那里逐格路径一帧能走 6 万格，
-///   是帧率崩掉的根源。1024 = 2¹⁰（16³ 叶子对窗口 ≈ 半个球冠，像样的重叠都会过线；
-///   再抬到 4096 会让复合体叶子走逐格、单网格走块路径 ⇒「复合 ≡ 单网格」等价直接爆炸）。
-long long VoxelShape::sBlockSampleMinVolume = 1024;
-
 /// ★ 记账块级化（默认开；关掉 = 回到旧的逐格记账，仅供单测 A/B）：
 ///   开启后 run_cell 的候选侧不再逐格枚举，改按 4x4x4 块推进，每块一次 GetWord + 一次球心距，
 ///   记 1 条**块号**（bit31 打标，C# 侧按整 4³ 字清零）。接触几何完全不受影响。见 run_cell。
@@ -2034,7 +2026,7 @@ atomic<float> VoxelShape::sLastGridOverlap[2] { { 0.0f }, { 0.0f } };
 // [0]=调用次数  [1]=未干预（派生无效 / 轴不平行 / 交集为空 / 两侧都实心或对称）
 // [2]=按探测结果定了符号  [3]=其中与传入轴符号相反（真的翻转）的次数
 atomic<uint32_t> VoxelShape::sAxisFixStats[4] { { 0 }, { 0 }, { 0 }, { 0 } };
-atomic<uint32_t> VoxelShape::sDiagBranch[8] { { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 } };
+atomic<uint64> VoxelShape::sDiagBranch[10];
 bool VoxelShape::sDiagBranchEnabled = false;
 
 
@@ -4988,47 +4980,16 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 	// 筛选体素；候选侧的盒不参与筛选（候选区间是逐格仿射映射算的），记了只会画出误导性的大框。
 	(iterate_side == 0? inVoxel1 : inVoxel2)->RecordDebugQueryBox(iter_box[iterate_side]);
 
-	// ---- 2c) ★★★ B 方案「块抽样」门槛（2026-11-06）----
-	//
-	// 大重叠（深嵌球、碎块撞击）时逐格窄相位一帧要走几万格（实测 5m 球埋基岩：遍历 6 万格/步，
-	// ~100ns/格），是帧率崩掉的根源。这里按**遍历侧重叠区间的格数**把查询分成两档：
-	//
-	//   · 区间格数 < sBlockSampleMinVolume：小重叠（静止方块、角色脚下）⇒ 走原逐格路径，
-	//     下面所有行为与旧版**逐位一致**。
-	//   · 区间格数 ≥ 门槛：大重叠 ⇒ 接触和记账都按 2x2x2 块抽样：
-	//     遍历侧不再逐格枚举，改为枚举**块角格**（全局偶数下标，块 = [角, 角+1]³ 的 8 格）；
-	//     一个块最多产出 **1 个接触点**（代表对 = 块心当"直径 2 格的体素" × 窗口里的候选实心格），
-	//     记账则把块内 8 个遍历格 + 窗口里全部候选实心格记全（dedup 去重，承压一颗一次）。
-	//     代价（刻意接受）：接触从每格一对变成每块一对（少 8 倍、位置在块心，无偏）；
-	//     记账边缘多记一层窗口壳（与 try_record_block 的粗判同一量级的"宁可多记"）。
-	//
-	// 块的锚点用**全局偶数下标**（不是 range 起点）：chunk 是 8 对齐的，chunk 子盒里的偶数角
-	// 恰好把整个 chunk 铺满且跨 chunk 不重不漏 —— chunk 级剪枝（4c）跳掉的 chunk 不会留下
-	// "半块没处理"的洞（块角落在被剪 chunk 里、格落在候选 chunk 里的块，由候选 chunk 那次
-	// visit 自己的角枚举处理）。块内格记账时夹回 range，防止把区间外的实心格记进来。
-	bool block_sample = false;
-	const int *blk_ir = nullptr;
-	if (has_range[iterate_side])
-	{
-		blk_ir = range[iterate_side];
-		const long long blk_vol = (long long)(blk_ir[3] - blk_ir[0] + 1)
-			* (long long)(blk_ir[4] - blk_ir[1] + 1) * (long long)(blk_ir[5] - blk_ir[2] + 1);
-		block_sample = blk_vol >= sBlockSampleMinVolume;
-	}
+	// ---- 2c) 两条通路的分工（2026-12-14 用户令定稿）----
+	//   · **接触几何：恒逐格**。原来的「2x2x2 块抽样」接触通路已整条删除（它让每 8 格只产
+	//     1 个代表接触，接触面被稀化成块心一点，法线/深度也按"直径 2 格的体素"算）。
+	//   · **挖格记账：恒块级**。走下面 carve_separate 的独立 4³ 块通路（一次 GetWord 判整块、
+	//     每块只写 1 条带 bit31 标记的块号），与接触几何零耦合。
 
-	// ★ 块级记账已整体搬进 run_cell 的 block4 分支（按 4³ 块推进、记带标记的块号）。
-	//   这里恒 0 ⇒ sRecordBlockAgg 关掉时的旧逐格路径逐位不变，不会被 "格号对齐" 污染。
-	const int agg_mask = 0;
-
-	// ★★★ 2026-11-07：挖洞记账 与 接触点/法线 **彻底分成两条通路**。
+	// ★★★ 挖洞记账 与 接触点/法线 **彻底分成两条通路**。
 	//   true ⇒ 记账由「独立 4³ 块通路」在遍历之前一次跑完（按 4³ 块推进、块内零逐格），
 	//          接触循环里不再有任何记账代码，退出条件只看接触配额；
 	//   false ⇒ 旧的「逐格记账混在 run_cell 里」路径，供单测 A/B 做逐位基线。
-	//   ★★ 不看 block_sample（2026-11-07 晚修正）：门槛 1024 是**接触几何**的分档，
-	//     现场是 16³ 叶子 compound 互撞，单对重叠区普遍只有几百格 ⇒ block_sample 恒 false
-	//     ⇒ 上一版 4³ 通路一次都没启用，日志仍是「记录 7764~12335 格」的逐格记账。
-	//     现在只要这一对有记账通道，挖洞就一律走 4³；接触仍按 block_sample 决定逐格 / 2³ 抽样，
-	//     两条通路互不影响（用户令：「碰撞点还是逐格计算，挖洞全部走 4³ 推进」）。
 	const bool carve_separate = inRecord != nullptr && has_range[iterate_side]
 		&& sRecordBlockAgg && sRecordBlockShift == 2;
 
@@ -5159,21 +5120,12 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 							+ inVoxel2->mVoxelSize * inScale2.Abs().ReduceMin());
 	float dist_limit = filter_dist / (cand.mVoxel->mVoxelSize * cand.mScale.Abs().ReduceMin());
 
-	// ★ B 方案块抽样的派生常量（逐格路径全为旧值 ⇒ 逐位一致）：
-	//   blk_half_cand = 遍历侧"块"的半宽（候选格单位）。逐格 = 半格 0.5；块 = 2 格宽 ⇒ 半宽 =
-	//   一个遍历格长折算到候选格单位（cell_len_iter / cell_len_cand）。
-	//   half_sum4：mode 2 深度公式的"两半宽之和"（候选格单位）—— 逐格 1.0（半格 + 半格），
-	//   块 = blk_half_cand + 0.5。深度 = min_cell_len * (half_sum4 − dmax4)。
-	//   filter_lim：球筛半径（候选格单位）= 遍历侧内切半宽 + 候选侧内切半格；块多出一个遍历半格。
-	//   mode 0 / mode 1 全局轴分支的 radius_sum、mode 1 球分支的 filter_dist 同理各加一份遍历半宽。
+	// ★ 几何全部按**单格**算（半格 0.5 / 两半格之和 1.0）。blk_half_cand 只剩记账侧
+	//   （4³ 块通路的 lim4）在用，不参与接触几何。
 	const float cand_cell_len = cand.mVoxel->mVoxelSize * cand.mScale.Abs().ReduceMin();
 	const float iter_cell_len = iterate_is_1? cell_len_0 : cell_len_1;
 	const float blk_half_cand = iter_cell_len / cand_cell_len;
-	const float half_sum4 = block_sample? (blk_half_cand + 0.5f) : 1.0f;
-	const float filter_lim = block_sample? dist_limit + 0.5f * blk_half_cand : dist_limit;
-	const float filter_lim_sq = filter_lim * filter_lim;
-	const float radius_sum_sel = block_sample? radius_sum + iter.mRadius : radius_sum;
-	const float filter_dist_sel = block_sample? filter_dist + 0.5f * iter_cell_len : filter_dist;
+	const float filter_lim_sq = dist_limit * dist_limit;
 
 	// ---- 4) 遍历**遍历侧**的实心格；每一格用跨格枚举找出**候选侧**里的候选实心格 ----
 	//
@@ -5296,67 +5248,6 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 		//   记住"这一格的强度已经计过了"。候选侧没有这个便利，走 sDedupFirstHit 查表。
 		bool iter_recorded = false;
 
-		// ★★★ B 方案块抽样（block_sample）专有状态：
-		//   contact_done：本块已经产出过 1 个代表接触 ⇒ 窗口里剩下的候选格只记账、不再算几何。
-		//   blk_recorded / record_block_cells()：块的**遍历侧 8 格**记账。要等窗口里出现第一颗
-		//     实心候选格才记（窗口全空 = 这个块根本没碰到对方 ⇒ 一格都不许记，否则会把没撞到
-		//     的格整块挖掉）。8 格互不重复（块角唯一），不用 dedup；格号夹回 blk_ir（range），
-		//     防止块伸出重叠区间时把区间外的实心格记进来。记完置 iter_recorded ⇒ 下面
-		//     record_pair 的遍历侧分支自动停用，候选侧照常去重记账。
-		bool contact_done = false;
-		bool blk_recorded = false;
-		auto record_block_cells = [&]()
-		{
-			if (blk_recorded || inRecord == nullptr)
-				return;
-			blk_recorded = true;
-			iter_recorded = true;
-			if (agg_mask != 0)
-			{
-				// ★ 记账聚合（A/B）：遍历侧只记 **1 条**（块角格号），不再循环块内 8 格。
-				const int bx = inX & ~agg_mask, by = inY & ~agg_mask, bz = inZ & ~agg_mask;
-				if (bx >= blk_ir[0] && by >= blk_ir[1] && bz >= blk_ir[2]
-					&& bx <= blk_ir[3] && by <= blk_ir[4] && bz <= blk_ir[5])
-				{
-					const float strength = iter.mVoxel->GetContactStrengthAtCell(bx, by, bz);
-					const uint32_t cell = sPackCell(uint(bx), uint(by), uint(bz));
-					if (iterate_is_1)
-					{
-						inRecord->mStrength1 += strength;
-						sRecordCell(inRecord, true, cell);
-					}
-					else
-					{
-						inRecord->mStrength2 += strength;
-						sRecordCell(inRecord, false, cell);
-					}
-				}
-				return;
-			}
-			for (int dz = 0; dz < 2; ++dz)
-				for (int dy = 0; dy < 2; ++dy)
-					for (int dx = 0; dx < 2; ++dx)
-					{
-						const int bx = inX + dx, by = inY + dy, bz = inZ + dz;
-						if (bx < blk_ir[0] || by < blk_ir[1] || bz < blk_ir[2]
-							|| bx > blk_ir[3] || by > blk_ir[4] || bz > blk_ir[5])
-							continue;					// 块伸出重叠区间的部分不记
-						if (!iter.mVoxel->IsSolid(bx, by, bz))
-							continue;
-						const float strength = iter.mVoxel->GetContactStrengthAtCell(bx, by, bz);
-						const uint32_t cell = sPackCell(uint(bx), uint(by), uint(bz));
-						if (iterate_is_1)
-						{
-							inRecord->mStrength1 += strength;
-							sRecordCell(inRecord, true, cell);
-						}
-						else
-						{
-							inRecord->mStrength2 += strength;
-							sRecordCell(inRecord, false, cell);
-						}
-					}
-		};
 
 		// ★ 2x2x2 邻域「八格全实心」判定（= 这一格被自己一侧的实心整格埋住）。
 		//   mode 1 用它把**深埋**格对切到整网格全局轴：逐对格心连线在深嵌时方向互相抵消
@@ -5405,15 +5296,10 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 			if (inRecord == nullptr)
 				return;
 
-			// ★ 记账聚合（A/B，默认关）：候选侧格号对齐到块角 ⇒ 同一块被几十颗候选格命中
-			//   也只记 1 条（去重走现有 sDedupFirstHit，key 换成块角格号）。
-			const int agg_m = agg_mask;
-
 			// ★★ 按格去重（见 sDedupFirstHit 的说明）：一颗格只计一次强度、只记一次格号。
 			//   遍历侧 = 本轮常量（bool）；候选侧 = 被相邻遍历格重复枚举（哈希）。
 			const uint32_t cell_iter = sPackCell(uint(inX), uint(inY), uint(inZ));
-			const uint32_t cell_cand = agg_m == 0? sPackCell(uint(x), uint(y), uint(z))
-				: sPackCell(uint(x & ~agg_m), uint(y & ~agg_m), uint(z & ~agg_m));
+			const uint32_t cell_cand = sPackCell(uint(x), uint(y), uint(z));
 
 			// ---- shape1 侧 ----
 			bool first1 = iterate_is_1? !iter_recorded : sDedupFirstHit(inRecord->mDedupGen, cell_cand);
@@ -5535,9 +5421,7 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 
 		// ★★★ 第一层先跑一次：接触点配额已经打满（大面积重叠的主路段）⇒ 第二层整个不跑，
 		//   只做一次块级粗判 + 整块记账。（放在计时段之前，避免提前 return 漏记探测耗时。）
-		//   ★ 块抽样路径不走这里：块的记账（record_block_cells + 窗口逐格 record_pair）和
-		//     每块一个代表接触都由下面的第二层循环一手包办，这里再扫一遍是重复劳动。
-		if (!block_sample && !carve_separate && try_record_block())
+		if (!carve_separate && try_record_block())
 			return;
 
 		// ---- 4) 逐格枚举：遍历侧的实心格 × 跨格枚举出的候选实心格 ----
@@ -5570,65 +5454,9 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 			return !carve_separate && can_record;	// ★ 分离模式下记账已独立完成，配额满就停
 		};
 
-		// ★★★ B 方案：本块的**代表格**（块模式下至多这一格产接触）。
-		//   定义 = 块心（inCC）所在的候选格；是空格就沿**同一列**（x/z 不变）上下找最近的实心格。
-		//   ★ 为什么不能用"窗口扫描第一个通过者"：分块地形里同一个块会被多个叶子查询各扫一次，
-		//     每次的窗口（夹到各自叶子的实心范围）不一样 ⇒ "第一个"随查询切法变 ⇒ 单网格 vs 复合体
-		//     接触数对不上（VoxelShapeCompoundTerrain 的逐位一致检查当场红）。
-		//   ★ 为什么螺旋找最近实心格也不行：复合路径里每片叶子只看得见自己的格，接缝两侧的叶子
-		//     会给同一个块各找一个"最近实心格" ⇒ 一个块产出 2~4 条重复接触（实测 14 vs 89）。
-		//     **列**是唯一归属一片叶子的（x/z 定死）⇒ 拥有这一列的叶子找到的格 = 单网格会找到的
-		//     同一颗格，别的叶子在这一列上无格可找 ⇒ 天然去重、两方案逐位一致。
-		//   ★ 含入格在重叠场景必然实心（块心扎在对方实体里）⇒ 列搜索只是擦边/浅重叠的兜底。
-		int rep_c[3] = { 0, 0, 0 };
-		bool rep_valid = false;
-		if (block_sample)
-		{
-			const int c0[3] = { int(std::floor(inCC[0])), int(std::floor(inCC[1])), int(std::floor(inCC[2])) };
-			if (cand.mVoxel->IsSolid(c0[0], c0[1], c0[2]))
-			{
-				rep_c[0] = c0[0]; rep_c[1] = c0[1]; rep_c[2] = c0[2];
-				rep_valid = true;
-			}
-			// 列搜索余量 = 块半宽 + 1（原来的 2 格块是 ±2，与 B 方案一致）
-			else for (int dy = -2; dy <= 2 && !rep_valid; ++dy)
-			{
-				if (dy == 0)
-					continue;
-				if (cand.mVoxel->IsSolid(c0[0], c0[1] + dy, c0[2]))
-				{
-					rep_c[0] = c0[0]; rep_c[1] = c0[1] + dy; rep_c[2] = c0[2];
-					rep_valid = true;
-				}
-			}
-		}
-
-		// ★★★ 2026-11-07：挖洞记账已**整体搬出** run_cell，改由遍历之前的独立 4³ 块通路一次跑完。
-		//   这里只剩「接触几何」：块抽样时把三重循环缩到代表格 rep_c 一格，
-		//   法线 / 深度 / 接触位置 / SubShapeID 全在原路径里算，一行未改。
-		//   ★ 无记账通道（CharacterVirtual 脚下、ShapeCast）的大重叠查询同样缩到 rep_c，
-		//     这是上一轮的性能修正，与记账无关，保持不变。
-		const bool block4 = block_sample && sRecordBlockAgg && sRecordBlockShift == 2;
-		int lo_run[3] = { inLo[0], inLo[1], inLo[2] };
-		int hi_run[3] = { inHi[0], inHi[1], inHi[2] };
-		if (block4)
-		{
-			// 接触配额已满 ⇒ 后面几何不必再跑（记账不受影响，它已独立跑完）
-			if (num_contacts >= sMaxContactPoints)
-				return;
-			// 循环缩成 rep_c 一格：接触仍由同一颗代表格按原路径产出
-			if (rep_valid)
-			{
-				for (int k = 0; k < 3; ++k) { lo_run[k] = rep_c[k]; hi_run[k] = rep_c[k]; }
-			}
-			else
-			{
-				lo_run[0] = 1; hi_run[0] = 0;		// 空窗口，不产接触
-			}
-		}
-		for (int z = lo_run[2]; z <= hi_run[2] && keep_scanning(); ++z)
-			for (int y = lo_run[1]; y <= hi_run[1] && keep_scanning(); ++y)
-				for (int x = lo_run[0]; x <= hi_run[0] && keep_scanning(); ++x)
+		for (int z = inLo[2]; z <= inHi[2] && keep_scanning(); ++z)
+			for (int y = inLo[1]; y <= inHi[1] && keep_scanning(); ++y)
+				for (int x = inLo[0]; x <= inHi[0] && keep_scanning(); ++x)
 				{
 				if (hot)
 					sStatProbes.fetch_add(1, std::memory_order_relaxed);	// 调试统计：格对探测次数
@@ -5637,8 +5465,6 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 
 					// 球近似筛选（候选侧格坐标系单位）：跨格集合比球宽（角上的格对），收回到球面内。
 					// 直接用格下标算，不需要先算格心的世界坐标 —— 被刷掉的格对连 center_cand 都不用算。
-					// ★ 块抽样：遍历侧当"直径 2 格的体素"，球心 = 块心（inCC 传进来的就是块心）、
-					//   半径多出一个遍历半格（filter_lim_sq 在上面按 block_sample 选好）。
 					float dx = float(x) + 0.5f - inCC[0];
 					float dy = float(y) + 0.5f - inCC[1];
 					float dz = float(z) + 0.5f - inCC[2];
@@ -5654,30 +5480,11 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 				if (sNormalMode == 2)
 				{
 					dmax4 = max(abs(dx), max(abs(dy), abs(dz)));
-					// ★ 块抽样：half_sum4 = 块半宽 + 候选半格（逐格路径 = 1.0，逐位一致）
-					if (min_cell_len * (half_sum4 - dmax4) <= min_cell_len * 0.05f)
+					// 单格口径：两半格之和 = 1.0
+					if (min_cell_len * (1.0f - dmax4) <= min_cell_len * 0.05f)
 						continue;
 				}
 
-				// ★★★ B 方案块抽样：候选格过了球筛（+ mode 2 死区）⇒ 这一对是**真重叠**，才记账。
-				//   ★★ 记账必须放在筛选**之后**（2026-11-06 实测修正）：一开始放在 IsSolid 之后
-				//   —— 深穿透时每块窗口 30~60 个实心格全记（哈希 + 材质查表各一次），
-				//   单查询 23 万次 record_pair，比逐格路径慢 15 倍。放在这里后记账量回到与
-				//   逐格路径同一量级（逐格路径也是"过了球筛 + 死区才记"）。
-				//   记账范围：块的遍历侧 8 格（夹回 range）+ 这颗候选格（dedup 去重、承压一颗一次）。
-				//   接触：只有**代表格**（块心所在格，见上面的 rep_c）往下走几何；其余候选格只记账。
-			if (block_sample && !block4 && !carve_separate)
-			{
-				record_block_cells();
-				record_pair(x, y, z);
-			}
-			if (block_sample)
-			{
-				if (contact_done || num_contacts >= sMaxContactPoints)
-					continue;
-				if (x != rep_c[0] || y != rep_c[1] || z != rep_c[2])
-					continue;					// 非代表格：只记账，不算几何
-			}
 
 					// 内部格过滤（sInteriorSkipPairs）：1 = 两侧都内部才跳；2 = 任一侧内部就跳。
 						// 内部格 = 6 邻全实心、埋在自己实体深处，它的接触与表面格的接触重复/冗余。
@@ -5692,23 +5499,13 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 					if (!iter_interior_done)
 					{
 						iter_is_interior = iter.mVoxel->IsVoxelInterior(inX, inY, inZ);
-						// ★ 块抽样：遍历侧按**整块 8 格**判内部 —— 块角埋在实体深处、但块里含着
-						//   表面格（块面露在空气/接触面上）的块不能算内部。skip=2（任一侧内部就跳）
-						//   时尤其致命：深埋方块 vs 基岩，接触界面全靠"遍历侧表面格 × 对方格"的对，
-						//   按块角判内部会把含表面层的块整块判成内部 ⇒ 接触全部跳掉 ⇒ 方块穿底
-						//   （VoxelShapeGlobalAxisSignBedrock 实测 y 从 0 掉到 -60）。
-						//   ★ 只在块模式下做（块角才是角格）；逐格路径必须保持旧版单格判定逐位不变。
-						if (block_sample)
-							for (int k = 1; k < 8 && iter_is_interior; ++k)
-								iter_is_interior = iter.mVoxel->IsVoxelInterior(inX + (k & 1), inY + ((k >> 1) & 1), inZ + ((k >> 2) & 1));
 						iter_interior_done = true;
 					}
 						bool cand_is_interior = cand.mVoxel->IsVoxelInterior(x, y, z);
 					if (sInteriorSkipPairs == 2? (iter_is_interior || cand_is_interior)
 						: (iter_is_interior && cand_is_interior))
 					{
-						// ★ 块抽样：记账已在 IsSolid 处一手包办（更早、更全），这里只管跳接触。
-						if (inRecord != nullptr && !carve_separate && !block_sample)
+						if (inRecord != nullptr && !carve_separate)
 						{
 							record_pair(x, y, z);
 							// 配额刚打满 ⇒ 本窗口剩下的格退回块级粗记账（与 mode 2 分支同款）
@@ -5727,9 +5524,8 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 					//   x/y/z 与 inX/inY/inZ 都在手上 ⇒ 当场记账，不碰法线、不碰 SubShapeID。
 				//   ★ 接触点配额（sMaxContactPoints）只限制**接触**，不限制记账：满了之后的格对
 				//     退回第一层块级粗记账（try_record_block），格集合仍然记全（2026-11-05 改）。
-				//   ★ 块抽样：记账已在 IsSolid 处完成（record_pair 那颗），这里整段跳过。
 					// ============================================================
-					if (sNormalMode == 2 && !block_sample && !carve_separate)
+					if (sNormalMode == 2 && !carve_separate)
 					{
 						record_pair(x, y, z);
 						// 记账已完成；接触点配额用完 ⇒ 这一格到此为止，本窗口剩下的格不再细算
@@ -6034,8 +5830,7 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 						//   的中心，轴带水平分量 ⇒ 同一帧同一几何，深度 0.0349 变成 0.0576（1.65×）
 						//   ⇒ 求解器每帧多推开 0.4 格 ⇒ 方块弹起悬空、再落下、再弹 = 抖动。
 						//   两侧格长不同时取小者（保守，不会虚高）。见 `VoxelShapeChunkTerrainJitterDiag`。
-						//   ★ 块抽样：half_sum4 = 块半宽 + 候选半格（逐格 = 1.0，逐位一致）。
-						depth = min_cell_len * (half_sum4 - dmax4);
+						depth = min_cell_len * (1.0f - dmax4);
 						// 重叠 <= 0（相切 / 分离）不产生接触：留一条 0 深度的接触只会让求解器
 						// 在洞壁上反复犹豫（每帧正负翻转），这正是"左右抖"的另一半来源。
 						// 另有 0.05 格死区：亚毫米重叠里法线方向仍是"格的表面朝向"（离散），推力方向会在
@@ -6051,8 +5846,7 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 						if (m1_global)
 							// 八格全实心：法线是全局轴、与格心连线不平行 ⇒ 用沿轴的投影重叠，
 							// 不能再用球距离（那会按 |Δc| 算出假穿透：轴横向时 |Δc| 小而半径和近整格）
-							// ★ 块抽样：radius_sum_sel = radius_sum + 遍历侧一个投影半径（块 = 2 格宽）。
-							depth = radius_sum_sel - abs((center_cand - inCenterIter).Dot(contact_axis));
+							depth = radius_sum - abs((center_cand - inCenterIter).Dot(contact_axis));
 						else
 						{
 							// ★ 纯球语义（2026-11-05 用户令）：depth = 内切球半径和 − 格心距，与上面
@@ -6064,19 +5858,18 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 							//   力方向恒定 ⇒ 平地上极限环抖动（用户实测：轴对齐抖、带旋转反而不抖）。
 							//   内切球下错位格对 |Δc| > 直径、在球筛处就已被毙掉，假接触不存在；
 							//   轻微穿透本来就是球语义的常态，交给 Jolt slop（0.32 格）吸收。
-							depth = filter_dist_sel - (center_cand - inCenterIter).Length();
+							depth = filter_dist - (center_cand - inCenterIter).Length();
 						}
 					}
 					else
-						// ★ 块抽样：radius_sum_sel 同上（mode 1 全局轴分支共用）。
-						depth = radius_sum_sel - abs((center_cand - inCenterIter).Dot(contact_axis));
+						depth = radius_sum - abs((center_cand - inCenterIter).Dot(contact_axis));
 					// ★ 已去掉 -max_separation 的推测性放宽：只有真正重叠（depth > 0）才产接触。
 					if (depth < 0.0f)
 						continue;
 
 					// mode 0 / 1：相交要等深度算完（投影式）才知道 ⇒ 在这里补记；mode 2 已在上面记过。
 					// ★ 块抽样：记账已在 IsSolid 处完成，跳过。
-					if (sNormalMode != 2 && !block_sample && !carve_separate)
+					if (sNormalMode != 2 && !carve_separate)
 					{
 						record_pair(x, y, z);
 						// 同上：记账已完成，接触点配额满 ⇒ 这一格到此为止，本窗口剩下的格不再细算
@@ -6108,14 +5901,8 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 					//   mode 1 非全局分支：纯球语义（见深度处注释）⇒ 接触点在**内切球面**上 = 半格长；
 					//   mode 1 的 n8 全局轴分支 + mode 0：法线是格轴 / 全局轴，投影半径（mRadius
 					//   就是沿全局轴算的）才是"沿该方向到格面"的正确量，保持不变。
-					//   ★ 块抽样：遍历侧的点到**块的接触面** = 遍历侧 push 翻倍（半格→整格 /
-					//     投影半径→2 倍）。接触点落在块面上而不是块内的格面上，位置无偏。
 					float push_1 = (sNormalMode == 2 || (sNormalMode == 1 && !m1_global))? 0.5f * cell_len_0 : radius_1;
 					float push_2 = (sNormalMode == 2 || (sNormalMode == 1 && !m1_global))? 0.5f * cell_len_1 : radius_2;
-					if (block_sample)
-					{
-						if (iterate_is_1) push_1 += push_1; else push_2 += push_2;
-					}
 					Vec3 point1 = center1 + contact_axis * push_1;
 					Vec3 point2 = center2 - contact_axis * push_2;
 
@@ -6124,6 +5911,10 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 					{
 						uint32 br = (use_global4 || m1_global)? 0 : (pure_face4? 2 : 4);
 						sDiagBranch[br + (contact_axis.GetY() >= 0.0f? 0 : 1)].fetch_add(1, std::memory_order_relaxed);
+						float ny = abs(contact_axis.GetY());
+						sDiagBranch[8].fetch_add(uint64(ny * 1000.0f), std::memory_order_relaxed);
+						if (ny < 0.5f)
+							sDiagBranch[9].fetch_add(1, std::memory_order_relaxed);
 					}
 
 					SubShapeID id_cand = cand.mVoxel->EncodeSubShapeID(*cand.mIDCreator, uint(x), uint(y), uint(z)).GetID();
@@ -6141,8 +5932,6 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 					ioCollector.AddHit(result);
 
 					++num_contacts;
-					// ★ 块抽样：本块的 1 个代表接触已经产出（每块最多一个，见循环开头的门控）
-					contact_done = true;
 					if (hot)
 						sStatContacts.fetch_add(1, std::memory_order_relaxed);	// 调试统计：实际产出的接触点
 				}
@@ -6176,22 +5965,12 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 	const Vec4 b_lm0 = Vec4::sReplicate(float(max(0, smin[0]))), b_lm1 = Vec4::sReplicate(float(max(0, smin[1]))), b_lm2 = Vec4::sReplicate(float(max(0, smin[2])));
 	const Vec4 b_hm0 = Vec4::sReplicate(float(min(size[0] - 1, smax[0]))), b_hm1 = Vec4::sReplicate(float(min(size[1] - 1, smax[1]))), b_hm2 = Vec4::sReplicate(float(min(size[2] - 1, smax[2])));
 
-	// 窗口半宽（候选格单位，逐轴）：
-	//   逐格 = 0.5（格心 ± 半格 straddle，与旧版逐位一致）；
-	//   块抽样 = 遍历侧块（2x2x2）在候选空间里的**精确** AABB 半宽 Σ_i |cell_step[i][k]| ——
-	//   块的 8 个格心相对块心的偏移 = Σ_i (±0.5)·cell_step[i]，逐轴分量的最大绝对值就是它。
-	//   旋转的网格（碎块斜着砸）下这一项自动变大，窗口跟着放宽，不会漏。
-	const float blk_hw[3] =
-	{
-		block_sample? abs(cell_step[0].GetX()) + abs(cell_step[1].GetX()) + abs(cell_step[2].GetX()) : 0.5f,
-		block_sample? abs(cell_step[0].GetY()) + abs(cell_step[1].GetY()) + abs(cell_step[2].GetY()) : 0.5f,
-		block_sample? abs(cell_step[0].GetZ()) + abs(cell_step[1].GetZ()) + abs(cell_step[2].GetZ()) : 0.5f,
-	};
-	const Vec4 b_hx = Vec4::sReplicate(blk_hw[0]);
-	const Vec4 b_hy = Vec4::sReplicate(blk_hw[1]);
-	const Vec4 b_hz = Vec4::sReplicate(blk_hw[2]);
-	// 遍历侧坐标偏移：逐格取格心（+0.5），块抽样取**块心**（+1.0 = 块角格心再 + 半个块）
-	const float fx_add = block_sample? 1.0f : 0.5f;
+	// 窗口半宽（候选格单位，逐轴）= 0.5：格心 ± 半格 straddle。
+	const Vec4 b_hx = Vec4::sReplicate(0.5f);
+	const Vec4 b_hy = Vec4::sReplicate(0.5f);
+	const Vec4 b_hz = Vec4::sReplicate(0.5f);
+	// 遍历侧坐标偏移：取格心（+0.5）
+	const float fx_add = 0.5f;
 
 	int buf_x[4], buf_y[4], buf_z[4];
 	Vec3 buf_c[4];
@@ -6530,48 +6309,8 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 		const float vs_it = iter_voxel->mVoxelSize;
 		const float hx_it = iter_voxel->mHalfExtent.GetX(), hy_it = iter_voxel->mHalfExtent.GetY(), hz_it = iter_voxel->mHalfExtent.GetZ();
 
-		// inLo3/inHi3 = 这个子盒的格下标界（直接路径传 range，chunk 路径传 chunk ∩ range）。
-		auto visit_chunk = [&](const AABox &inSub, const int (&inLo3)[3], const int (&inHi3)[3])
+		auto visit_chunk = [&](const AABox &inSub)
 		{
-			// ★★★ B 方案块抽样：不逐格枚举，改枚举**块角格**（全局偶数下标）。
-			//   块 = [角, 角+1]³ 的 8 格；角格实心直接处理，角格为空时再查其余 7 格
-			//   （凹口的块角常常是空的，只要块里还有实心格就得处理 —— 记账在 run_cell 里做，
-			//   不依赖角格本身实心）。chunk 是 8 对齐 ⇒ chunk 子盒内的偶数角恰好把子盒铺满、
-			//   跨 chunk 不重不漏；被 4c 剪枝跳掉的 chunk 也不会留下半块（块角落在被剪 chunk、
-			//   格落在候选 chunk 的块，由候选 chunk 那一次的角枚举处理）。
-			if (block_sample)
-			{
-				const Vec3 &bo = iter.mOrigin;
-				const Vec3 &bs0 = iter.mStep[0], &bs1 = iter.mStep[1], &bs2 = iter.mStep[2];
-				for (int z = inLo3[2] & ~1; z <= inHi3[2]; z += 2)
-					for (int y = inLo3[1] & ~1; y <= inHi3[1]; y += 2)
-						for (int x = inLo3[0] & ~1; x <= inHi3[0]; x += 2)
-						{
-							if (!still_walking())
-								return;
-							if (!iter_voxel->IsSolid(x, y, z))
-							{
-								bool any = false;
-								for (int k = 1; k < 8 && !any; ++k)
-									any = iter_voxel->IsSolid(x + (k & 1), y + ((k >> 1) & 1), z + ((k >> 2) & 1));
-								if (!any)
-									continue;
-							}
-							buf_x[nbuf] = x;
-							buf_y[nbuf] = y;
-							buf_z[nbuf] = z;
-							// 块心（世界）：格心表达式（mOrigin + (下标+0.5)*步进）再 + 半个块
-							buf_c[nbuf] = bo + float(x + 1) * bs0 + float(y + 1) * bs1 + float(z + 1) * bs2;
-							if (++nbuf == 4)
-							{
-								flush_batch(4);
-								nbuf = 0;
-								if (!still_walking())
-									return;
-							}
-						}
-				return;
-			}
 			// 表面过滤只在 sInteriorSkipPairs == 2 时启用（与 run_cell 的格对过滤同开关）：
 			// mode 0/1 下内部格照常枚举，语义与旧版逐位一致。
 			// ★★ 记账路径（inRecord != nullptr）**必须全格枚举**（2026-11-05 用户令）：表面枚举会把
@@ -6692,9 +6431,6 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 				int cell[3];
 				auto visit_column = [&](int inI, int inJ)
 				{
-					// ★ 块抽样：块角格三轴都是全局偶数下标 ⇒ 奇数列里没有角格，整列跳过
-					if (block_sample && (((inI & 1) | (inJ & 1)) != 0))
-						return;
 					if (!still_walking())
 						return;
 
@@ -6707,13 +6443,8 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 						if (t0 > t1)
 							return;
 					}
-					// ★ 块抽样：块角格 = t 的全局偶数下标；窗口下沿碰到奇数时退一格把角包进来
-					//   （那个块的低半在窗口外，但窗口内的格仍要记到账）
-					const int t_start = block_sample? (t0 & ~1) : t0;
-					for (int t = t_start; t <= t1; ++t)
+					for (int t = t0; t <= t1; ++t)
 					{
-						if (block_sample && (t & 1))
-							continue;
 						cell[a0] = inI;
 						cell[a1] = inJ;
 						cell[kax] = t;
@@ -6721,30 +6452,6 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 					{
 						sStatVisitedCells.fetch_add(1, std::memory_order_relaxed);	// 调试统计：遍历过的格（含空格）
 						sStatColumnCells.fetch_add(1, std::memory_order_relaxed);	// 诊断：列枚举路径访问的格
-					}
-					if (block_sample)
-					{
-						// ★ 块抽样：8 格里任一实心才处理（凹口块角为空的同款兜底）；不跑表面过滤
-						//   （记账要全格，run_cell 的格对级内部过滤仍然生效）
-						bool any8 = false;
-						for (int k = 0; k < 8 && !any8; ++k)
-							any8 = iter.mVoxel->IsSolid(cell[0] + (k & 1), cell[1] + ((k >> 1) & 1), cell[2] + ((k >> 2) & 1));
-						if (!any8)
-							continue;
-						// 块心（世界）：格心表达式 + 半个块
-						Vec3 center = iter.mOrigin + float(cell[0] + 1) * iter.mStep[0] + float(cell[1] + 1) * iter.mStep[1] + float(cell[2] + 1) * iter.mStep[2];
-						buf_x[nbuf] = cell[0];
-						buf_y[nbuf] = cell[1];
-						buf_z[nbuf] = cell[2];
-						buf_c[nbuf] = center;
-						if (++nbuf == 4)
-						{
-							flush_batch(4);
-							nbuf = 0;
-							if (!still_walking())
-								return;
-						}
-						continue;
 					}
 					if (!iter.mVoxel->IsSolid(cell[0], cell[1], cell[2]))
 						continue;
@@ -6798,9 +6505,7 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 		{
 			// 直接用原浮点盒：按格下标重建会比它宽不到一格，浅接触场景多出一层实心格
 			//（实测 8^3 浅接触 +0.6 us 就是这一层）
-			const int dlo[3] = { ir[0], ir[1], ir[2] };
-			const int dhi[3] = { ir[3], ir[4], ir[5] };
-			visit_chunk(iter_box[iterate_side], dlo, dhi);
+			visit_chunk(iter_box[iterate_side]);
 		}
 		else for (int cz = cmin[2]; cz <= cmax[2]; ++cz)
 			for (int cy = cmin[1]; cy <= cmax[1]; ++cy)
@@ -6896,7 +6601,7 @@ void VoxelShape::sCollideVoxelGrids(const VoxelShape *inVoxel1, Vec3Arg inScale1
 					}
 					AABox sub(Vec3(lo[0] * vs_it - hx_it, lo[1] * vs_it - hy_it, lo[2] * vs_it - hz_it),
 						Vec3((hi[0] + 1) * vs_it - hx_it, (hi[1] + 1) * vs_it - hy_it, (hi[2] + 1) * vs_it - hz_it));
-					visit_chunk(sub, lo, hi);
+					visit_chunk(sub);
 				}
 	}
 
