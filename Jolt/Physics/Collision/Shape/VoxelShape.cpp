@@ -6,6 +6,7 @@
 
 #include <Jolt/Physics/Collision/Shape/VoxelShape.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/CompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/PolyhedronSubmergedVolumeCalculator.h>
 #include <Jolt/Physics/Collision/CollisionDispatch.h>
@@ -2115,6 +2116,18 @@ uint VoxelShape::sGetBitsForSize(int inSize)
 	while (bits < 32 && (uint(1) << bits) < uint(inSize))
 		++bits;
 	return bits;
+}
+
+// 查询路径用的单位球：半径 0.5 = 单位盒的内切球，乘格缩放后正好贴住格面中心。
+// 与 sGetUnitBox 同一套进程级单例约定，窄相位多线程只读。
+static const SphereShape *sGetUnitSphere()
+{
+	static const SphereShape *sUnitSphere = []() {
+		SphereShape *sphere = new SphereShape(0.5f);
+		sphere->AddRef();
+		return sphere;
+	}();
+	return sUnitSphere;
 }
 
 const BoxShape *VoxelShape::sGetUnitBox()
@@ -4381,6 +4394,24 @@ void VoxelShape::sCollideConvexVsVoxel(const Shape *inShape1, const Shape *inSha
 	shape1_world_bounds.ExpandBy(Vec3::sReplicate(inCollideShapeSettings.mMaxSeparationDistance));
 	AABox local_box = sWorldBoxToVoxelLocal(shape1_world_bounds, voxel_com2, inScale2);
 	voxel->RecordDebugQueryBox(local_box);		// 调试：面板画"查询框"
+
+	// ★★ 查询路径（mQueryOnly，轮胎悬挂）把每个实心格当成**内切球**而不是立方体：
+	//   立方体的棱角接触点让 WheelShapeContactCollector 反推的法线沿 ±X/±Z 跳、竖直分量塌到 0
+	//   （压一格 0.0625 m 台阶就减速+下陷）。球面法线随位置连续变化，台阶过渡平滑；
+	//   半径 0.5（内切）保证平地格顶高度不变，不改角色站立高度。
+	//   物理仿真路径（非 queryOnly）仍走下面的立方体盒，确定性/接触语义完全不变。
+	//   球不能沿 X 拉成长条 ⇒ 这条路径不走游程合并，逐格一次查询。
+	if (inCollideShapeSettings.mQueryOnly)
+	{
+		const SphereShape *unit_sphere = sGetUnitSphere();
+		voxel->sVisitSolidVoxelsInBox(local_box, inScale2, voxel_com2,
+			[inShape1, inScale1, inCenterOfMassTransform1, &inSubShapeIDCreator1, voxel, &inSubShapeIDCreator2, &inCollideShapeSettings, &out_collector, &inShapeFilter, unit_sphere](int inX, int inY, int inZ, const Mat44 &inCellTransform, Vec3 inCellScale)
+			{
+				SubShapeIDCreator cell_id = voxel->EncodeSubShapeID(inSubShapeIDCreator2, uint(inX), uint(inY), uint(inZ));
+				CollisionDispatch::sCollideShapeVsShape(inShape1, unit_sphere, inScale1, inCellScale, inCenterOfMassTransform1, inCellTransform, inSubShapeIDCreator1, cell_id, inCollideShapeSettings, out_collector, inShapeFilter);
+			});
+		return;
+	}
 
 	const BoxShape *unit_box = sGetUnitBox();
 

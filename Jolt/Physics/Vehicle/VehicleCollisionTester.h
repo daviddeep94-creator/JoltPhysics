@@ -1,4 +1,4 @@
-// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
+﻿// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
 // SPDX-FileCopyrightText: 2021 Jorrit Rouwe
 // SPDX-License-Identifier: MIT
 
@@ -135,7 +135,9 @@ public:
 	/// @param inConvexRadiusFraction Fraction of half the wheel width (or wheel radius if it is smaller) that is used as the convex radius
 	/// @param inUp World space up vector, used to reject voxel side walls as drivable ground
 	/// @param inMaxSlopeAngle Max angle (rad) that is considered for colliding wheels (same as ray / sphere testers)
-									VehicleCollisionTesterCastCylinder(ObjectLayer inObjectLayer, float inConvexRadiusFraction = 0.1f, Vec3Arg inUp = Vec3::sAxisY(), float inMaxSlopeAngle = DegreesToRadians(80.0f)) : VehicleCollisionTester(inObjectLayer), mConvexRadiusFraction(inConvexRadiusFraction), mUp(inUp), mCosMaxSlopeAngle(Cos(inMaxSlopeAngle)) { JPH_ASSERT(mConvexRadiusFraction >= 0.0f && mConvexRadiusFraction <= 1.0f); }
+	/// @param inNormalOuterRadii 每个轮胎的法线合并外圈半径（绝对米），按轮索引；0 = 关闭（退回单点径向法线）。
+	///        外圈内每个体素贡献一个径向法线，按横向距离加权平均，抹平台阶棱角单点的倾倒法线。
+									VehicleCollisionTesterCastCylinder(ObjectLayer inObjectLayer, float inConvexRadiusFraction = 0.1f, Vec3Arg inUp = Vec3::sAxisY(), float inMaxSlopeAngle = DegreesToRadians(80.0f), const float *inNormalOuterRadii = nullptr, int inNumWheels = 0) : VehicleCollisionTester(inObjectLayer), mConvexRadiusFraction(inConvexRadiusFraction), mUp(inUp), mCosMaxSlopeAngle(Cos(inMaxSlopeAngle)) { JPH_ASSERT(mConvexRadiusFraction >= 0.0f && mConvexRadiusFraction <= 1.0f); for (int i = 0; i < inNumWheels; ++i) mNormalOuterRadii.push_back(inNormalOuterRadii[i]); }
 
 	// See: VehicleCollisionTester
 	virtual bool					Collide(PhysicsSystem &inPhysicsSystem, const VehicleConstraint &inVehicleConstraint, uint inWheelIndex, RVec3Arg inOrigin, Vec3Arg inDirection, const BodyID &inVehicleBodyID, Body *&outBody, SubShapeID &outSubShapeID, RVec3 &outContactPosition, Vec3 &outContactNormal, float &outSuspensionLength) const override;
@@ -145,6 +147,8 @@ private:
 	float							mConvexRadiusFraction;
 	Vec3							mUp;
 	float							mCosMaxSlopeAngle;
+
+	Array<float>					mNormalOuterRadii;
 };
 
 JPH_NAMESPACE_END
