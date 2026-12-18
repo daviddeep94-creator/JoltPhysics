@@ -80,6 +80,9 @@ public:
 	/// Beware this can create a race condition if you're running collision queries in parallel. See class documentation for more information.
 	void							RemoveShape(uint inIndex);
 
+	/// Remove sorted unique indices in one stable pass. Invalid input leaves the shape unchanged.
+	bool							RemoveShapesSorted(const uint32 *inIndices, uint inCount);
+
 	/// Modify the position / orientation of a shape.
 	/// Beware this can create a race condition if you're running collision queries in parallel. See class documentation for more information.
 	void							ModifyShape(uint inIndex, Vec3Arg inPosition, QuatArg inRotation);

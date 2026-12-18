@@ -118,6 +118,8 @@ void BodyManager::Init(uint inMaxBodies, uint inNumBodyMutexes, const BroadPhase
 
 	// Allocate space for bodies
 	mBodies.reserve(inMaxBodies);
+	mOccupiedWords.resize((mBodies.capacity() + 31) / 32, 0);
+	mOccupiedGroups.resize((mOccupiedWords.size() + 31) / 32, 0);
 
 	// Allocate space for active bodies
 	for (BodyID *&active_bodies : mActiveBodies)
@@ -303,7 +305,7 @@ bool BodyManager::AddBody(Body *ioBody)
 			JPH_ASSERT(mBodyIDFreeListStart & cIsFreedBody);
 			idx = uint32(mBodyIDFreeListStart >> cFreedBodyIndexShift);
 			JPH_ASSERT(!sIsValidBodyPointer(mBodies[idx]));
-			mBodyIDFreeListStart = uintptr_t(mBodies[idx]);
+			UnlinkFreeBody(idx);
 			mBodies[idx] = ioBody;
 		}
 		else
@@ -322,6 +324,8 @@ bool BodyManager::AddBody(Body *ioBody)
 		}
 
 		// Update cached number of bodies
+		mOccupiedWords[idx >> 5] |= uint32(1) << (idx & 31);
+		mOccupiedGroups[idx >> 10] |= uint32(1) << ((idx >> 5) & 31);
 		mNumBodies++;
 	}
 
@@ -329,6 +333,37 @@ bool BodyManager::AddBody(Body *ioBody)
 	uint8 seq_no = GetNextSequenceNumber(idx);
 	ioBody->mID = BodyID(idx, seq_no);
 	return true;
+}
+
+void BodyManager::SetFreePredecessor(uintptr_t inLink, uint32 inPrevious)
+{
+	if (inLink == cBodyIDFreeListEnd)
+		return;
+	const uint32 index = uint32(inLink >> cFreedBodyIndexShift);
+	if (inPrevious == index + 1)
+		mFreePredecessors.erase(index);
+	else
+		mFreePredecessors[index] = inPrevious;
+}
+
+void BodyManager::UnlinkFreeBody(uint32 inIndex)
+{
+	const uintptr_t next = uintptr_t(mBodies[inIndex]);
+	if ((mBodyIDFreeListStart >> cFreedBodyIndexShift) == inIndex)
+	{
+		mBodyIDFreeListStart = next;
+		if (next != cBodyIDFreeListEnd)
+			mFreePredecessors.erase(uint32(next >> cFreedBodyIndexShift));
+		return;
+	}
+
+	const auto it = mFreePredecessors.find(inIndex);
+	const uint32 prev = it == mFreePredecessors.end()? inIndex + 1 : it->second;
+	JPH_ASSERT(prev < mBodies.size() && (uintptr_t(mBodies[prev]) >> cFreedBodyIndexShift) == inIndex);
+	if (it != mFreePredecessors.end())
+		mFreePredecessors.erase(it);
+	mBodies[prev] = mBodies[inIndex];
+	SetFreePredecessor(next, prev);
 }
 
 bool BodyManager::AddBodyWithCustomID(Body *ioBody, const BodyID &inBodyID)
@@ -351,29 +386,7 @@ bool BodyManager::AddBodyWithCustomID(Body *ioBody, const BodyID &inBodyID)
 			if (sIsValidBodyPointer(mBodies[idx]))
 				return false; // Return error
 
-			// Remove the entry from the freelist
-			uintptr_t idx_start = mBodyIDFreeListStart >> cFreedBodyIndexShift;
-			if (idx == idx_start)
-			{
-				// First entry, easy to remove, the start of the list is our next
-				mBodyIDFreeListStart = uintptr_t(mBodies[idx]);
-			}
-			else
-			{
-				// Loop over the freelist and find the entry in the freelist pointing to our index
-				// TODO: This is O(N), see if this becomes a performance problem (don't want to put the freed bodies in a double linked list)
-				uintptr_t cur, next;
-				for (cur = idx_start; cur != cBodyIDFreeListEnd >> cFreedBodyIndexShift; cur = next)
-				{
-					next = uintptr_t(mBodies[cur]) >> cFreedBodyIndexShift;
-					if (next == idx)
-					{
-						mBodies[cur] = mBodies[idx];
-						break;
-					}
-				}
-				JPH_ASSERT(cur != cBodyIDFreeListEnd >> cFreedBodyIndexShift);
-			}
+			UnlinkFreeBody(idx);
 
 			// Put the body in the slot
 			mBodies[idx] = ioBody;
@@ -381,6 +394,8 @@ bool BodyManager::AddBodyWithCustomID(Body *ioBody, const BodyID &inBodyID)
 		else
 		{
 			// Ensure that all body IDs up to this body ID have been allocated and added to the free list
+			if (idx > mBodies.size())
+				SetFreePredecessor(mBodyIDFreeListStart, uint32(mBodies.size()));
 			while (idx > mBodies.size())
 			{
 				// Push the id onto the freelist
@@ -393,6 +408,8 @@ bool BodyManager::AddBodyWithCustomID(Body *ioBody, const BodyID &inBodyID)
 		}
 
 		// Update cached number of bodies
+		mOccupiedWords[idx >> 5] |= uint32(1) << (idx & 31);
+		mOccupiedGroups[idx >> 10] |= uint32(1) << ((idx >> 5) & 31);
 		mNumBodies++;
 	}
 
@@ -412,7 +429,12 @@ Body *BodyManager::RemoveBodyInternal(const BodyID &inBodyID)
 	JPH_ASSERT(!body->IsActive());
 	JPH_ASSERT(!body->IsInBroadPhase(), "Use BodyInterface::RemoveBody to remove this body first!");
 
+	mOccupiedWords[idx >> 5] &= ~(uint32(1) << (idx & 31));
+	if (mOccupiedWords[idx >> 5] == 0)
+		mOccupiedGroups[idx >> 10] &= ~(uint32(1) << ((idx >> 5) & 31));
+
 	// Push the id onto the freelist
+	SetFreePredecessor(mBodyIDFreeListStart, idx);
 	mBodies[idx] = (Body *)mBodyIDFreeListStart;
 	mBodyIDFreeListStart = (uintptr_t(idx) << cFreedBodyIndexShift) | cIsFreedBody;
 
@@ -666,10 +688,18 @@ void BodyManager::GetBodyIDs(BodyIDVector &outBodies) const
 	outBodies.clear();
 	outBodies.reserve(mNumBodies);
 
-	// Iterate the list and find the bodies that are not null
-	for (const Body *b : mBodies)
-		if (sIsValidBodyPointer(b))
-			outBodies.push_back(b->GetID());
+	// Enumerate in the same order as the original linear scan, skipping empty runs.
+	const uint groups = uint((mBodies.size() + 1023) / 1024);
+	for (uint g = 0; g < groups; ++g)
+		for (uint32 words = mOccupiedGroups[g]; words != 0; words &= words - 1)
+		{
+			const uint word = (g << 5) + CountTrailingZeros(words);
+			for (uint32 bits = mOccupiedWords[word]; bits != 0; bits &= bits - 1)
+			{
+				const uint idx = (word << 5) + CountTrailingZeros(bits);
+				outBodies.push_back(mBodies[idx]->GetID());
+			}
+		}
 
 	// Validate that our reservation was correct
 	JPH_ASSERT(outBodies.size() == mNumBodies);

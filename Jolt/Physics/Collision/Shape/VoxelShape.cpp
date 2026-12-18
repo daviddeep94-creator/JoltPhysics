@@ -217,8 +217,6 @@ static inline uint64 sStepBodyHash(const void *inLeaf)
 	return h;
 }
 
-// 批量读侧缓存作废（定义在 sGetStepBreakRecords 后；步界/清表点调用）
-static inline void sInvalidateBreakBatch();
 
 static inline const VoxelStepBody *sStepBodyLookup(const void *inLeaf)
 {
@@ -453,7 +451,6 @@ void VoxelShape::sSetStepBodies(const VoxelStepBody *inBodies, uint inCount,
 	}
 	sStepBreakEnabled = inConfig.mEnabled != 0
 	                 && !sStepBodies.empty();
-	sInvalidateBreakBatch();	// 破记录按步清零 ⇒ 批量读缓存也是按步的
 	lock_guard<mutex> lock(sStepBreakMutex);
 	sStepBreakRecords.clear();
 	sBreakCellsA.clear(); sBreakCellsB.clear();
@@ -465,7 +462,6 @@ void VoxelShape::sSetStepBreakCfgOnly(const VoxelStepBreakConfig &inConfig)
 	sStepBreakCfg = inConfig;
 	sStepBreakEnabled = inConfig.mEnabled != 0
 	                 && !sStepBodies.empty();
-	sInvalidateBreakBatch();
 	lock_guard<mutex> lock(sStepBreakMutex);
 	sStepBreakRecords.clear();
 	sBreakCellsA.clear(); sBreakCellsB.clear();
@@ -481,7 +477,6 @@ void VoxelShape::sClearStepBodies()
 	sLastEntryData = nullptr;	// 摊平表作废 ⇒ 下次 sSetStepBodies 必重建哈希
 	sLastEntryCount = 0;
 	sStepBreakEnabled = false;
-	sInvalidateBreakBatch();	// 快照变了 ⇒ 批量读缓存里的叶子归属全作废
 	lock_guard<mutex> lock(sStepBreakMutex);
 	sStepBreakRecords.clear();
 	sBreakCellsA.clear(); sBreakCellsB.clear();
@@ -498,46 +493,6 @@ uint VoxelShape::sGetStepBreakRecords(VoxelStepBreakRecord *outRecords, uint inC
 	return n;
 }
 
-// ---- 批量读侧缓存（sGetStepBreakBatch）----
-// 步内有效：sBeginStepPairs（账本清零）/ sSetStepBodies / sSetStepBreakCfgOnly /
-// sClearStepBodies（破记录清零）任一发生即作废，下次读取重建。破记录只在步进内写入，
-// C# 的读取都在步进后、下一步开始前 ⇒ 读侧两次调用之间缓存稳定。
-static std::vector<uint32_t>	sBatchMeta;			// 每对 4 项：offA cntA offB cntB
-static std::vector<float>		sBatchStrength;		// 每对 2 项：A（=记录 body1 侧）、B
-static std::vector<uint32_t>	sBatchCellsA, sBatchCellsB;
-static std::vector<uint16_t>	sBatchLeafA, sBatchLeafB;
-static bool						sBatchValid = false;
-
-static inline void sInvalidateBreakBatch()
-{
-	sBatchValid = false;
-}
-/// 纯拷贝：格号在判破那一刻已经连同记录抄进池（见 sFillBreakRecordCells），
-/// 这里只把池和记录的 (off,cnt) 原样交给读侧。
-/// ★ 池顺序 = 破记录顺序（只在新建记录前追加）⇒ 记录里的偏移就是批次内的偏移，
-///   不需要重排、也不需要再扫一遍账本。
-static void sBuildBreakBatch()
-{
-	lock_guard<mutex> lock(sStepBreakMutex);
-	const uint32 pairCount = uint32(sStepBreakRecords.size());
-	sBatchMeta.resize(size_t(pairCount) * 4u);
-	sBatchStrength.resize(size_t(pairCount) * 2u);
-	for (uint32 i = 0; i < pairCount; ++i)
-	{
-		const VoxelStepBreakRecord &r = sStepBreakRecords[i];
-		sBatchMeta[size_t(i) * 4u + 0u] = r.mCellOffA;
-		sBatchMeta[size_t(i) * 4u + 1u] = r.mCellCntA;
-		sBatchMeta[size_t(i) * 4u + 2u] = r.mCellOffB;
-		sBatchMeta[size_t(i) * 4u + 3u] = r.mCellCntB;
-		sBatchStrength[size_t(i) * 2u + 0u] = r.mStrengthA;
-		sBatchStrength[size_t(i) * 2u + 1u] = r.mStrengthB;
-	}
-	sBatchCellsA.assign(sBreakCellsA.begin(), sBreakCellsA.end());
-	sBatchLeafA.assign(sBreakLeafA.begin(), sBreakLeafA.end());
-	sBatchCellsB.assign(sBreakCellsB.begin(), sBreakCellsB.end());
-	sBatchLeafB.assign(sBreakLeafB.begin(), sBreakLeafB.end());
-}
-
 bool VoxelShape::sGetStepBreakBatch(uint32_t *outSizes, uint32_t *outMeta, float *outStrength,
                                     uint32_t *outCellsA, uint16_t *outLeafA, uint32_t inCapA,
                                     uint32_t *outCellsB, uint16_t *outLeafB, uint32_t inCapB,
@@ -545,41 +500,46 @@ bool VoxelShape::sGetStepBreakBatch(uint32_t *outSizes, uint32_t *outMeta, float
 {
 	// 每对封顶已在判破侧执行（sFillBreakRecordCells 按 sMaxCellsPerSide）⇒ 这里不再截断。
 	(void)inPerPairCap;
-	if (!sBatchValid)
-	{
-		sBuildBreakBatch();
-		sBatchValid = true;
-	}
-	const uint32 pairCount = uint32(sBatchMeta.size() / 4u);
+	// 两次读取都在步末完成。池内已经按破记录顺序排列，直接写入调用方缓冲。
+	lock_guard<mutex> lock(sStepBreakMutex);
+	const uint32 pairCount = uint32(sStepBreakRecords.size());
 	if (outSizes != nullptr)
 	{
 		outSizes[0] = pairCount;
-		outSizes[1] = uint32(sBatchCellsA.size());
-		outSizes[2] = uint32(sBatchCellsB.size());
+		outSizes[1] = uint32(sBreakCellsA.size());
+		outSizes[2] = uint32(sBreakCellsB.size());
 	}
 	if (outMeta == nullptr)
 		return true;
 
 	// 第二段：按第一段报的尺寸分配；调用方缓冲不足就截断（对齐旧口径「宁可少挖」）。
 	{
-		const size_t n = size_t(pairCount) * 4u;
-		if (outMeta != nullptr)
-			memcpy(outMeta, sBatchMeta.data(), n * sizeof(uint32_t));
-		if (outStrength != nullptr)
-			memcpy(outStrength, sBatchStrength.data(), size_t(pairCount) * 2u * sizeof(float));
-		const uint32 nA = std::min<uint32>(uint32(sBatchCellsA.size()), inCapA);
+		for (uint32 i = 0; i < pairCount; ++i)
+		{
+			const VoxelStepBreakRecord &r = sStepBreakRecords[i];
+			outMeta[4u * i] = r.mCellOffA;
+			outMeta[4u * i + 1] = r.mCellCntA;
+			outMeta[4u * i + 2] = r.mCellOffB;
+			outMeta[4u * i + 3] = r.mCellCntB;
+			if (outStrength != nullptr)
+			{
+				outStrength[2u * i] = r.mStrengthA;
+				outStrength[2u * i + 1] = r.mStrengthB;
+			}
+		}
+		const uint32 nA = std::min<uint32>(uint32(sBreakCellsA.size()), inCapA);
 		if (outCellsA != nullptr && nA > 0)
 		{
-			memcpy(outCellsA, sBatchCellsA.data(), size_t(nA) * sizeof(uint32_t));
+			memcpy(outCellsA, sBreakCellsA.data(), size_t(nA) * sizeof(uint32_t));
 			if (outLeafA != nullptr)
-				memcpy(outLeafA, sBatchLeafA.data(), size_t(nA) * sizeof(uint16_t));
+				memcpy(outLeafA, sBreakLeafA.data(), size_t(nA) * sizeof(uint16_t));
 		}
-		const uint32 nB = std::min<uint32>(uint32(sBatchCellsB.size()), inCapB);
+		const uint32 nB = std::min<uint32>(uint32(sBreakCellsB.size()), inCapB);
 		if (outCellsB != nullptr && nB > 0)
 		{
-			memcpy(outCellsB, sBatchCellsB.data(), size_t(nB) * sizeof(uint32_t));
+			memcpy(outCellsB, sBreakCellsB.data(), size_t(nB) * sizeof(uint32_t));
 			if (outLeafB != nullptr)
-				memcpy(outLeafB, sBatchLeafB.data(), size_t(nB) * sizeof(uint16_t));
+				memcpy(outLeafB, sBreakLeafB.data(), size_t(nB) * sizeof(uint16_t));
 		}
 	}
 	return true;
@@ -915,7 +875,6 @@ void VoxelShape::sBeginStepPairs()
 		sClaimIdxGenCur = 1;
 	if (++sClaimChainGenCur == 0)
 		sClaimChainGenCur = 1;
-	sInvalidateBreakBatch();	// 账本按步清零 ⇒ 批量读缓存跟着作废
 
 	// ★ 每步清空「整对 body 跨子 shape 累加器」，避免上一帧的强度残留在这一帧误判。
 	for (uint i = 0; i < sStrengthShards; ++i)

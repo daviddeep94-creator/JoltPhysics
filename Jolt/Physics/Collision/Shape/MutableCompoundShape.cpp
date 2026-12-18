@@ -227,6 +227,31 @@ uint MutableCompoundShape::AddShape(Vec3Arg inPosition, QuatArg inRotation, cons
 	}
 }
 
+bool MutableCompoundShape::RemoveShapesSorted(const uint32 *inIndices, uint inCount)
+{
+	if (inCount == 0)
+		return true;
+	const uint size = uint(mSubShapes.size());
+	if (inIndices == nullptr || inCount > size || inIndices[inCount - 1] >= size)
+		return false;
+	for (uint i = 1; i < inCount; ++i)
+		if (inIndices[i - 1] >= inIndices[i])
+			return false;
+
+	uint write = inIndices[0];
+	uint next = 1;
+	for (uint read = write + 1; read < size; ++read)
+	{
+		if (next < inCount && read == inIndices[next])
+			++next;
+		else
+			mSubShapes[write++] = mSubShapes[read];
+	}
+	mSubShapes.resize(write);
+	CalculateSubShapeBounds(inIndices[0], write - inIndices[0]);
+	return true;
+}
+
 void MutableCompoundShape::RemoveShape(uint inIndex)
 {
 	mSubShapes.erase(mSubShapes.begin() + inIndex);

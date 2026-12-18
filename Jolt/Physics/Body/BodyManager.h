@@ -7,6 +7,7 @@
 #include <Jolt/Physics/Body/Body.h>
 #include <Jolt/Core/Mutex.h>
 #include <Jolt/Core/MutexArray.h>
+#include <Jolt/Core/UnorderedMap.h>
 
 JPH_NAMESPACE_BEGIN
 
@@ -353,6 +354,16 @@ private:
 
 	/// Index of first entry in mBodies that is unused
 	uintptr_t						mBodyIDFreeListStart = cBodyIDFreeListEnd;
+
+	// Gaps created by custom IDs form descending runs. Only store predecessor
+	// links that differ from index + 1. The head has no predecessor.
+	UnorderedMap<uint32, uint32>	mFreePredecessors;
+	void							SetFreePredecessor(uintptr_t inLink, uint32 inPrevious);
+	void							UnlinkFreeBody(uint32 inIndex);
+
+	// Occupied slots, indexed in two levels to retain ascending slot order.
+	Array<uint32>					mOccupiedWords;
+	Array<uint32>					mOccupiedGroups;
 
 	/// Protects mBodies array (but not the bodies it points to), mNumBodies and mBodyIDFreeListStart
 	mutable Mutex					mBodiesMutex;
