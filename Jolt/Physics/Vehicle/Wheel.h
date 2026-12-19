@@ -55,10 +55,10 @@ public:
 	const WheelSettings *	GetSettings() const							{ return mSettings; }
 
 	/// Get the angular velocity (rad/s) for this wheel, note that positive means the wheel is rotating such that the car moves forward
-	float					GetAngularVelocity() const					{ return mAngularVelocity; }
+	virtual float			GetAngularVelocity() const					{ return mAngularVelocity; }
 
 	/// Update the angular velocity (rad/s)
-	void					SetAngularVelocity(float inVel)				{ mAngularVelocity = inVel; }
+	virtual void			SetAngularVelocity(float inVel)			{ mAngularVelocity = inVel; }
 
 	/// Get the current rotation angle of the wheel in radians [0, 2 pi]
 	float					GetRotationAngle() const					{ return mAngle; }
@@ -112,10 +112,13 @@ public:
 	float					GetLateralLambda() const					{ return mLateralPart.GetTotalLambda(); }
 
 	/// Internal function that should only be called by the controller. Used to apply impulses in the forward direction of the vehicle.
-	bool					SolveLongitudinalConstraintPart(const VehicleConstraint &inConstraint, float inMinImpulse, float inMaxImpulse);
+	virtual bool				SolveLongitudinalConstraintPart(const VehicleConstraint &inConstraint, float inMinImpulse, float inMaxImpulse);
 
 	/// Internal function that should only be called by the controller. Used to apply impulses in the sideways direction of the vehicle.
-	bool					SolveLateralConstraintPart(const VehicleConstraint &inConstraint, float inMinImpulse, float inMaxImpulse);
+	virtual bool				SolveLateralConstraintPart(const VehicleConstraint &inConstraint, float inMinImpulse, float inMaxImpulse);
+
+	/// Velocity of the tire contact location in world space. Default wheels use the vehicle body's contact point velocity.
+	virtual Vec3				GetTireContactVelocity(const VehicleConstraint &inConstraint) const;
 
 protected:
 	friend class VehicleConstraint;

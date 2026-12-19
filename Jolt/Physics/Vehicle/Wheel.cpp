@@ -90,4 +90,9 @@ bool Wheel::SolveLateralConstraintPart(const VehicleConstraint &inConstraint, fl
 	return mLateralPart.SolveVelocityConstraint(*inConstraint.GetVehicleBody(), *mContactBody, -mContactLateral, inMinImpulse, inMaxImpulse);
 }
 
+Vec3 Wheel::GetTireContactVelocity(const VehicleConstraint &inConstraint) const
+{
+	return inConstraint.GetVehicleBody()->GetPointVelocity(mContactPosition);
+}
+
 JPH_NAMESPACE_END

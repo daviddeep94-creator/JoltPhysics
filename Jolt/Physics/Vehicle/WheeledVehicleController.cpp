@@ -106,10 +106,8 @@ void WheelWV::Update(uint inWheelIndex, float inDeltaTime, const VehicleConstrai
 
 	if (mContactBody != nullptr)
 	{
-		const Body *body = inConstraint.GetVehicleBody();
-
 		// Calculate relative velocity between wheel contact point and floor
-		Vec3 relative_velocity = body->GetPointVelocity(mContactPosition) - mContactPointVelocity;
+		Vec3 relative_velocity = GetTireContactVelocity(inConstraint) - mContactPointVelocity;
 
 		// Cancel relative velocity in the normal plane
 		relative_velocity -= mContactNormal.Dot(relative_velocity) * mContactNormal;
@@ -676,7 +674,7 @@ bool WheeledVehicleController::SolveLongitudinalAndLateralConstraints(float inDe
 				w->mCombinedLongitudinalFriction, w->mCombinedLateralFriction, w->mLongitudinalSlip, w->mLateralSlip, inDeltaTime);
 
 			// Calculate relative velocity between wheel contact point and floor in longitudinal direction
-			Vec3 relative_velocity = mConstraint.GetVehicleBody()->GetPointVelocity(w->GetContactPosition()) - w->GetContactPointVelocity();
+			Vec3 relative_velocity = w->GetTireContactVelocity(mConstraint) - w->GetContactPointVelocity();
 			float relative_longitudinal_velocity = relative_velocity.Dot(w->GetContactLongitudinal());
 
 			// Calculate brake force to apply
