@@ -103,7 +103,8 @@ public:
 	bool					HasHitHardPoint() const						{ return mSuspensionMaxUpPart.IsActive(); }
 
 	/// Get the total impulse (N s) that was applied by the suspension
-	float					GetSuspensionLambda() const					{ return mSuspensionPart.GetTotalLambda() + mSuspensionMaxUpPart.GetTotalLambda(); }
+	class WheelPW *mPhysical = nullptr;
+	virtual float GetSuspensionLambda() const					{ return mSuspensionPart.GetTotalLambda() + mSuspensionMaxUpPart.GetTotalLambda(); }
 
 	/// Get total impulse (N s) applied along the forward direction of the wheel
 	float					GetLongitudinalLambda() const				{ return mLongitudinalPart.GetTotalLambda(); }

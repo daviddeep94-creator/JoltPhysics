@@ -15,6 +15,8 @@
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 
+#include <Jolt/Physics/Vehicle/PhysicalWheel.h>
+
 JPH_NAMESPACE_BEGIN
 
 bool VehicleCollisionTesterRay::Collide(PhysicsSystem &inPhysicsSystem, const VehicleConstraint &inVehicleConstraint, uint inWheelIndex, RVec3Arg inOrigin, Vec3Arg inDirection, const BodyID &inVehicleBodyID, Body *&outBody, SubShapeID &outSubShapeID, RVec3 &outContactPosition, Vec3 &outContactNormal, float &outSuspensionLength) const
@@ -331,12 +333,28 @@ bool VehicleCollisionTesterCastCylinder::Collide(PhysicsSystem &inPhysicsSystem,
 	const DefaultObjectLayerFilter default_object_layer_filter = inPhysicsSystem.GetDefaultLayerFilter(mObjectLayer);
 	const ObjectLayerFilter &object_layer_filter = mObjectLayerFilter != nullptr? *mObjectLayerFilter : default_object_layer_filter;
 
-	const IgnoreSingleBodyFilter default_body_filter(inVehicleBodyID);
-	const BodyFilter &body_filter = mBodyFilter != nullptr? *mBodyFilter : default_body_filter;
+	const Wheel *wheel = inVehicleConstraint.GetWheel(inWheelIndex);
+    const WheelSettings *wheel_settings = wheel->GetSettings();
+    class WheelFilter final : public BodyFilter
+    {
+    public:
+        WheelFilter(const VehicleConstraint &v, const BodyFilter *f) : vehicle(v), filter(f) { }
+        bool ShouldCollide(const BodyID &id) const override
+        {
+            return !filter || filter->ShouldCollide(id);
+        }
+        bool ShouldCollideLocked(const Body &body) const override
+        {
+            return vehicle.GetVehicleBody()->GetCollisionGroup().CanCollide(body.GetCollisionGroup())
+                && (!filter || filter->ShouldCollideLocked(body));
+        }
+        const VehicleConstraint &vehicle;
+        const BodyFilter *filter;
+    } physical_filter(inVehicleConstraint, mBodyFilter);
+    const IgnoreSingleBodyFilter default_body_filter(inVehicleBodyID);
+    const BodyFilter &body_filter = wheel->mPhysical? static_cast<const BodyFilter &>(physical_filter) : (mBodyFilter? *mBodyFilter : default_body_filter);
 
-	const WheelSettings *wheel_settings = inVehicleConstraint.GetWheel(inWheelIndex)->GetSettings();
-
-	// Get the wheel transform given that the cylinder rotates around the Y axis
+    // Get the wheel transform given that the cylinder rotates around the Y axis
 	RMat44 shape_transform = inVehicleConstraint.GetWheelWorldTransform(inWheelIndex, Vec3::sAxisY(), Vec3::sAxisX());
 	shape_transform.SetTranslation(inOrigin);
 
@@ -346,12 +364,13 @@ bool VehicleCollisionTesterCastCylinder::Collide(PhysicsSystem &inPhysicsSystem,
 	cylinder.SetEmbedded();
 
 	CollideShapeSettings settings;
-	settings.mMaxSeparationDistance = wheel_settings->mSuspensionMaxLength;
+	settings.mMaxSeparationDistance = wheel->mPhysical? 0.02f : wheel_settings->mSuspensionMaxLength;
 	settings.mQueryOnly = true;
 
 	Vec3 axle_direction = shape_transform.Multiply3x3(Vec3::sAxisY());
 	float normal_outer_radius = inWheelIndex < mNormalOuterRadii.size()? mNormalOuterRadii[inWheelIndex] : 0.0f;
-	WheelShapeContactCollector collector(inPhysicsSystem, inOrigin, inDirection, mUp, mCosMaxSlopeAngle, wheel_settings->mRadius, wheel_settings->mRadius, wheel_half_width, axle_direction, true, normal_outer_radius);
+	if (wheel->mPhysical) normal_outer_radius = max(normal_outer_radius, wheel_settings->mRadius);
+    WheelShapeContactCollector collector(inPhysicsSystem, inOrigin, inDirection, mUp, mCosMaxSlopeAngle, wheel_settings->mRadius, wheel_settings->mRadius, wheel_half_width, axle_direction, true, normal_outer_radius);
 	inPhysicsSystem.GetNarrowPhaseQueryNoLock().CollideShape(&cylinder, Vec3::sOne(), shape_transform, settings, inOrigin, collector, broadphase_layer_filter, object_layer_filter, body_filter);
 	if (collector.mBody == nullptr)
 		return false;

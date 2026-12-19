@@ -8,6 +8,9 @@
 #include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Vehicle/WheeledVehicleController.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Vehicle/PhysicalWheel.h>
+#include <Jolt/Physics/StateRecorderImpl.h>
+#include <Jolt/Physics/Collision/Shape/VoxelShape.h>
 #include "Layers.h"
 
 TEST_SUITE("WheeledVehicleTests")
@@ -24,7 +27,8 @@ TEST_SUITE("WheeledVehicleTests")
 	struct VehicleSettings
 	{
 		RVec3		mPosition { 0, 2, 0 };
-		bool		mUseCastSphere = true;
+		int mPhysical = -1;
+        bool		mUseCastSphere = true;
 		float		mWheelRadius = 0.3f;
 		float		mWheelWidth = 0.1f;
 		float		mHalfVehicleLength = 2.0f;
@@ -58,21 +62,21 @@ TEST_SUITE("WheeledVehicleTests")
 		vehicle.mMaxPitchRollAngle = DegreesToRadians(60.0f);
 
 		// Wheels
-		WheelSettingsWV *fl = new WheelSettingsWV;
+		WheelSettingsWV *fl = inSettings.mPhysical >= 0? new WheelSettingsPW : new WheelSettingsWV;
 		fl->mPosition = Vec3(inSettings.mHalfVehicleWidth, -inSettings.mWheelOffsetVertical, inSettings.mWheelOffsetHorizontal);
 		fl->mMaxSteerAngle = inSettings.mMaxSteeringAngle;
 		fl->mMaxHandBrakeTorque = 0.0f; // Front wheel doesn't have hand brake
 
-		WheelSettingsWV *fr = new WheelSettingsWV;
+		WheelSettingsWV *fr = inSettings.mPhysical >= 0? new WheelSettingsPW : new WheelSettingsWV;
 		fr->mPosition = Vec3(-inSettings.mHalfVehicleWidth, -inSettings.mWheelOffsetVertical, inSettings.mWheelOffsetHorizontal);
 		fr->mMaxSteerAngle = inSettings.mMaxSteeringAngle;
 		fr->mMaxHandBrakeTorque = 0.0f; // Front wheel doesn't have hand brake
 
-		WheelSettingsWV *bl = new WheelSettingsWV;
+		WheelSettingsWV *bl = inSettings.mPhysical >= 0? new WheelSettingsPW : new WheelSettingsWV;
 		bl->mPosition = Vec3(inSettings.mHalfVehicleWidth, -inSettings.mWheelOffsetVertical, -inSettings.mWheelOffsetHorizontal);
 		bl->mMaxSteerAngle = 0.0f;
 
-		WheelSettingsWV *br = new WheelSettingsWV;
+		WheelSettingsWV *br = inSettings.mPhysical >= 0? new WheelSettingsPW : new WheelSettingsWV;
 		br->mPosition = Vec3(-inSettings.mHalfVehicleWidth, -inSettings.mWheelOffsetVertical, -inSettings.mWheelOffsetHorizontal);
 		br->mMaxSteerAngle = 0.0f;
 
@@ -84,7 +88,8 @@ TEST_SUITE("WheeledVehicleTests")
 
 		for (WheelSettings *w : vehicle.mWheels)
 		{
-			w->mRadius = inSettings.mWheelRadius;
+			if (inSettings.mPhysical >= 0) static_cast<WheelSettingsPW *>(w)->mGeometry = uint(inSettings.mPhysical);
+            w->mRadius = inSettings.mWheelRadius;
 			w->mWidth = inSettings.mWheelWidth;
 			w->mSuspensionMinLength = inSettings.mSuspensionMinLength;
 			w->mSuspensionMaxLength = inSettings.mSuspensionMaxLength;
@@ -124,7 +129,12 @@ TEST_SUITE("WheeledVehicleTests")
 
 		// Create collision tester
 		RefConst<VehicleCollisionTester> tester;
-		if (inSettings.mUseCastSphere)
+		if (inSettings.mPhysical >= 0)
+        {
+            CHECK(WheelPW::CreateBodies(inContext.GetBodyInterface(), *constraint));
+            tester = new VehicleCollisionTesterCastCylinder(Layers::MOVING);
+        }
+        else if (inSettings.mUseCastSphere)
 			tester = new VehicleCollisionTesterCastSphere(Layers::MOVING, 0.5f * inSettings.mWheelWidth);
 		else
 			tester = new VehicleCollisionTesterRay(Layers::MOVING);
@@ -148,7 +158,123 @@ TEST_SUITE("WheeledVehicleTests")
 			CHECK(w->GetContactBodyID() == inGroundID);
 	}
 
-	TEST_CASE("TestBasicWheeledVehicle")
+	TEST_CASE("PhysicalWheelObstacle")
+    {
+        for (bool movable : { false, true })
+        {
+            CAPTURE(movable);
+            PhysicsTestContext c;
+            c.CreateFloor();
+            VehicleSettings settings;
+            settings.mPhysical = 0;
+            settings.mFourWheelDrive = true;
+            Ref<VehicleConstraint> v = AddVehicle(c, settings);
+            c.Simulate(2.0f);
+            // The obstacles are below the chassis. Only the tire can hit them.
+            Body &box = c.CreateBox(RVec3(0.9f, 0.19f, 2.6f), Quat::sIdentity(), movable? EMotionType::Dynamic : EMotionType::Static,
+                EMotionQuality::Discrete, movable? Layers::MOVING : Layers::NON_MOVING, Vec3(0.12f, 0.19f, 0.10f));
+            if (!movable) c.CreateBox(RVec3(-0.9f, 0.19f, 2.6f), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, Vec3(0.12f, 0.19f, 0.10f));
+            auto *controller = static_cast<WheeledVehicleController *>(v->GetController());
+            float box_z0 = box.GetPosition().GetZ();
+            controller->SetDriverInput(1, 0, 0, 0);
+            c.GetBodyInterface().ActivateBody(v->GetVehicleBody()->GetID());
+            c.Simulate(2.0f);
+            if (movable) CHECK(box.GetPosition().GetZ() > box_z0 + 0.5f);
+            else
+            {
+                CHECK(v->GetVehicleBody()->GetPosition().GetZ() > 0.3f);
+                CHECK(v->GetWheel(0)->mPhysical->mBody->GetPosition().GetZ() < 2.5f);
+            }
+            c.GetSystem()->RemoveStepListener(v);
+            c.GetSystem()->RemoveConstraint(v);
+            WheelPW::DestroyBodies(c.GetBodyInterface(), *v);
+        }
+    }
+
+    TEST_CASE("PhysicalWheelVoxelRoad")
+    {
+        Array<uint64> bits;
+        bits.resize(16 * 40, ~uint64(0));
+        PhysicsTestContext c;
+        BodyCreationSettings road(new VoxelShape(64, 4, 160, 0.1f, bits.data()), RVec3(0, -0.2f, 4), Quat::sIdentity(), EMotionType::Static, Layers::NON_MOVING);
+        Body &floor = c.CreateBody(road, EActivation::DontActivate);
+        VehicleSettings settings;
+        settings.mPhysical = 2;
+        settings.mFourWheelDrive = true;
+        Ref<VehicleConstraint> v = AddVehicle(c, settings);
+        c.Simulate(2.0f);
+        Wheel *w = v->GetWheel(0);
+        CHECK(w->GetContactBodyID() == floor.GetID());
+        Quat q = w->mPhysical->mBody->GetRotation();
+        static_cast<WheeledVehicleController *>(v->GetController())->SetDriverInput(1, 0, 0, 0);
+        c.GetBodyInterface().ActivateBody(v->GetVehicleBody()->GetID());
+        c.Simulate(1.5f);
+        CHECK(v->GetVehicleBody()->GetPosition().GetZ() > 0.3f);
+        CHECK(abs(q.Dot(w->mPhysical->mBody->GetRotation())) < 0.9999f);
+        CHECK(w->mPhysical->mBody->GetPosition().GetY() > 0.2f);
+        c.GetSystem()->RemoveStepListener(v);
+        c.GetSystem()->RemoveConstraint(v);
+        WheelPW::DestroyBodies(c.GetBodyInterface(), *v);
+    }
+
+    TEST_CASE("PhysicalWheelDrive")
+    {
+        for (int kind = 0; kind < 3; ++kind)
+        {
+            CAPTURE(kind);
+            PhysicsTestContext c;
+            BodyID floor = c.CreateFloor().GetID();
+            VehicleSettings settings;
+            settings.mPhysical = kind;
+            Ref<VehicleConstraint> v = AddVehicle(c, settings);
+            Body *car = v->GetVehicleBody();
+            c.Simulate(5.0f);
+            CHECK_FALSE(car->IsActive());
+            float load = 0;
+            for (Wheel *wheel : v->GetWheels())
+            {
+                Body *body = wheel->mPhysical->mBody;
+                CHECK_FALSE(body->IsActive());
+                CHECK(body->GetFriction() == 0);
+                CHECK(wheel->GetContactBodyID() == floor);
+                CHECK(wheel->GetSuspensionLength() >= settings.mSuspensionMinLength - 0.01f);
+                CHECK(wheel->GetSuspensionLength() < settings.mSuspensionMaxLength);
+                load += wheel->GetSuspensionLambda();
+            }
+            CHECK(abs(load * 60 / (1580 * 9.81f) - 1) < 0.05f);
+            auto *controller = static_cast<WheeledVehicleController *>(v->GetController());
+            controller->SetDriverInput(1, 0, 0, 0);
+            c.GetBodyInterface().ActivateBody(car->GetID());
+            c.Simulate(2.0f);
+            CHECK(car->GetPosition().GetZ() > 1);
+            StateRecorderImpl saved;
+            c.GetSystem()->SaveState(saved);
+            StateRecorderImpl frames[12];
+            for (auto &frame : frames)
+            {
+                c.SimulateSingleStep();
+                c.GetSystem()->SaveState(frame);
+            }
+            saved.Rewind();
+            CHECK(c.GetSystem()->RestoreState(saved));
+            for (auto &frame : frames)
+            {
+                c.SimulateSingleStep();
+                StateRecorderImpl replay;
+                c.GetSystem()->SaveState(replay);
+                CHECK(replay.GetData() == frame.GetData());
+            }
+            float speed = car->GetLinearVelocity().GetZ();
+            controller->SetDriverInput(0, 0, 1, 0);
+            c.Simulate(2.0f);
+            CHECK(abs(car->GetLinearVelocity().GetZ()) < speed);
+            c.GetSystem()->RemoveStepListener(v);
+            c.GetSystem()->RemoveConstraint(v);
+            WheelPW::DestroyBodies(c.GetBodyInterface(), *v);
+        }
+    }
+
+    TEST_CASE("TestBasicWheeledVehicle")
 	{
 		PhysicsTestContext c;
 		BodyID floor_id = c.CreateFloor().GetID();

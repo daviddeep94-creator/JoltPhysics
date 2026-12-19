@@ -17,6 +17,8 @@
 
 //#define JPH_TRACE_VEHICLE_STATS
 
+#include <Jolt/Physics/Vehicle/PhysicalWheel.h>
+
 JPH_NAMESPACE_BEGIN
 
 JPH_IMPLEMENT_SERIALIZABLE_VIRTUAL(WheeledVehicleControllerSettings)
@@ -703,7 +705,9 @@ bool WheeledVehicleController::SolveLongitudinalAndLateralConstraints(float inDe
 			{
 				// Assume we want to apply an angular impulse that makes the delta velocity between wheel and ground zero in one time step, calculate the amount of linear impulse needed to do that
 				float desired_angular_velocity = relative_longitudinal_velocity / settings->mRadius;
-				float linear_impulse = (w->GetAngularVelocity() - desired_angular_velocity) * settings->mInertia / settings->mRadius;
+				float linear_impulse = w->mPhysical != nullptr?
+                    (w->GetAngularVelocity() * settings->mRadius - relative_longitudinal_velocity) / (Square(settings->mRadius) / settings->mInertia + w->mPhysical->mBody->GetMotionProperties()->GetInverseMass()) :
+                    (w->GetAngularVelocity() - desired_angular_velocity) * settings->mInertia / settings->mRadius;
 
 				// Limit the impulse by max tire friction
 				float prev_lambda = w->GetLongitudinalLambda();
@@ -783,7 +787,7 @@ void WheeledVehicleController::Draw(DebugRenderer *inRenderer) const
 		inRenderer->DrawLine(min_suspension_pos, max_suspension_pos, Color::sGreen);
 
 		// Draw current length
-		RVec3 wheel_pos = ws_position + ws_direction * w->GetSuspensionLength();
+		RVec3 wheel_pos = w->mPhysical? w->mPhysical->mBody->GetCenterOfMassPosition() : ws_position + ws_direction * w->GetSuspensionLength();
 		inRenderer->DrawMarker(wheel_pos, w->GetSuspensionLength() < settings->mSuspensionMinLength? Color::sRed : Color::sGreen, constraint_size);
 
 		// Draw wheel basis
@@ -800,7 +804,8 @@ void WheeledVehicleController::Draw(DebugRenderer *inRenderer) const
 
 		// Draw wheel
 		RMat44 wheel_transform(Vec4(wheel_up, 0.0f), Vec4(wheel_right, 0.0f), Vec4(wheel_forward, 0.0f), wheel_pos);
-		wheel_transform.SetRotation(wheel_transform.GetRotation() * Mat44::sRotationY(-w->GetRotationAngle()));
+		if (w->mPhysical) wheel_transform = w->mPhysical->mBody->GetWorldTransform();
+        else wheel_transform.SetRotation(wheel_transform.GetRotation() * Mat44::sRotationY(-w->GetRotationAngle()));
 		inRenderer->DrawCylinder(wheel_transform, settings->mWidth * 0.5f, settings->mRadius, w->GetSuspensionLength() <= settings->mSuspensionMinLength? Color::sRed : Color::sGreen, DebugRenderer::ECastShadow::Off, DebugRenderer::EDrawMode::Wireframe);
 
 		if (w->HasContact())
