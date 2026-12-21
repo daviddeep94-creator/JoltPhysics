@@ -210,6 +210,9 @@ class JPH_EXPORT VoxelShape final : public Shape
 public:
 	JPH_OVERRIDE_NEW_DELETE
 
+	// TireShape::sRegister 需要调用 sCollideTireVsVoxel（私有分派函数）
+	friend class TireShape;
+
 	/// 默认构造函数（供 ShapeFunctions::mConstruct 使用，之后必须调用 Recalculate()）
 							VoxelShape() :
 		Shape(EShapeType::User1, EShapeSubType::User1)
@@ -1236,6 +1239,12 @@ private:
 
 	/// (任意形状, 体素) 的 collide：遍历**体素**（参数 inShape2）的实心格
 	static void				sCollideConvexVsVoxel(const Shape *inShape1, const Shape *inShape2, Vec3Arg inScale1, Vec3Arg inScale2, Mat44Arg inCenterOfMassTransform1, Mat44Arg inCenterOfMassTransform2, const SubShapeIDCreator &inSubShapeIDCreator1, const SubShapeIDCreator &inSubShapeIDCreator2, const CollideShapeSettings &inCollideShapeSettings, CollideShapeCollector &ioCollector, const ShapeFilter &inShapeFilter);
+
+	/// (实体轮胎形状, 体素) 的专用 collide：轮胎作为独立刚体撞体素地形/碎块走这里（脱不脱离都用）。
+	/// 内圈半径 = 轮胎形状半径（定接触点），外圈半径 = 内圈 + mNormalOuterRadiusExtra（定法线合并范围）。
+	/// 外圈内多个体素的「体素→轮心」方向按横向距离加权平均成**单法线**（完整三维，不去 x 分量），
+	/// 合并成单接触点 AddHit 一次。
+	static void				sCollideTireVsVoxel(const Shape *inShape1, const Shape *inShape2, Vec3Arg inScale1, Vec3Arg inScale2, Mat44Arg inCenterOfMassTransform1, Mat44Arg inCenterOfMassTransform2, const SubShapeIDCreator &inSubShapeIDCreator1, const SubShapeIDCreator &inSubShapeIDCreator2, const CollideShapeSettings &inCollideShapeSettings, CollideShapeCollector &ioCollector, const ShapeFilter &inShapeFilter);
 
 	/// (体素, 任意形状) 的 collide：遍历**体素**（参数 inShape1）的实心格
 	static void				sCollideVoxelVsVoxel(const Shape *inShape1, const Shape *inShape2, Vec3Arg inScale1, Vec3Arg inScale2, Mat44Arg inCenterOfMassTransform1, Mat44Arg inCenterOfMassTransform2, const SubShapeIDCreator &inSubShapeIDCreator1, const SubShapeIDCreator &inSubShapeIDCreator2, const CollideShapeSettings &inCollideShapeSettings, CollideShapeCollector &ioCollector, const ShapeFilter &inShapeFilter);

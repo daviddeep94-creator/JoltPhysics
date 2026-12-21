@@ -436,6 +436,9 @@ private:
 
 		/// Contact cache
 		CachedContactPoint *	mContactPoint;
+
+		/// Tire-vs-voxel outer tread friction impulse budget (N*s): k * compression * dt. 0 = inner point / not a tread point.
+		float					mTreadLoad = 0.0f;
 	};
 
 	using WorldContactPoints = StaticArray<WorldContactPoint, MaxContactPoints>;
@@ -467,6 +470,7 @@ private:
 		Body *					mBody2;
 		uint64					mSortKey;
 		Float3					mWorldSpaceNormal;
+		float                   mTread = 0.0f;
 		float					mCombinedFriction;
 		float					mInvMass1;
 		float					mInvInertiaScale1;
@@ -483,6 +487,10 @@ public:
 	static constexpr uint		cMaxBodyPairsLimit = ~uint(0) / sizeof(BodyPairMap::KeyValue);
 
 private:
+	/// Tire vs voxel: disable the normal row for outer tread points and store the
+	/// compression-derived friction impulse budget. Inner points keep hard support.
+	static void						sApplyTread(WorldContactPoint &ioWCP, const Body &inBody1, const Body &inBody2, float inDeltaTime, Vec3Arg inP1, Vec3Arg inP2, Vec3Arg inNormal);
+
 	/// Internal helper function to calculate the friction and non-penetration constraint properties. Templated to the motion type to reduce the amount of branches and calculations.
 	template <EMotionType Type1, EMotionType Type2>
 	JPH_INLINE void				TemplatedCalculateFrictionAndNonPenetrationConstraintProperties(ContactConstraint &ioConstraint, const ContactSettings &inSettings, float inDeltaTime, Vec3Arg inGravityDeltaTime, RMat44Arg inTransformBody1, RMat44Arg inTransformBody2, const Body &inBody1, const Body &inBody2);

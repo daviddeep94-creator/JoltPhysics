@@ -1,4 +1,4 @@
-// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
+﻿// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
 // SPDX-FileCopyrightText: 2021 Jorrit Rouwe
 // SPDX-License-Identifier: MIT
 
@@ -50,7 +50,7 @@ public:
 	const WheelSettingsWV *		GetSettings() const							{ return StaticCast<WheelSettingsWV>(mSettings); }
 
 	/// Apply a torque (N m) to the wheel for a particular delta time
-	void						ApplyTorque(float inTorque, float inDeltaTime)
+	virtual void				ApplyTorque(float inTorque, float inDeltaTime)
 	{
 		mAngularVelocity += inTorque * inDeltaTime / GetSettings()->mInertia;
 	}

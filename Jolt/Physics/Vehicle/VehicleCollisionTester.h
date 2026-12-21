@@ -151,4 +151,45 @@ private:
 	Array<float>					mNormalOuterRadii;
 };
 
+/// Collision tester for physical wheels (independent rigid bodies).
+///
+/// 与 CastCylinder/CastSphere 的区别：
+///  1. 形状可选：圆柱或球体（按轮索引）。
+///  2. 无斜坡过滤：轮胎与任意方向的物体都碰撞（撞墙、侧面路沿、翻车后的顶面）。
+///  3. 法线 = 体素→轮胎中心的完整三维向量（-mPenetrationAxis 归一化），不去任何分量。
+///  4. 内外圈双半径：内圈 = 轮胎半径（定碰撞点/悬挂长度），外圈 = 内圈 + 余量（合并范围内多体素法线）。
+class JPH_EXPORT VehicleCollisionTesterCastPhysicalWheel : public VehicleCollisionTester
+{
+public:
+	JPH_OVERRIDE_NEW_DELETE
+
+	/// @param inObjectLayer Object layer to test collision with
+	/// @param inConvexRadiusFraction Convex radius fraction of the query shape
+	/// @param inWheelShapes Per-wheel shape selector: 0 = cylinder, 1 = sphere
+	/// @param inInnerRadii Per-wheel inner (contact) radius in meters
+	/// @param inOuterRadii Per-wheel outer (normal merge) radius in meters, 0 = disable merge
+	/// @param inNumWheels Number of wheels
+									VehicleCollisionTesterCastPhysicalWheel(ObjectLayer inObjectLayer, float inConvexRadiusFraction, const uint8 *inWheelShapes, const float *inInnerRadii, const float *inOuterRadii, int inNumWheels) :
+		VehicleCollisionTester(inObjectLayer), mConvexRadiusFraction(inConvexRadiusFraction)
+	{
+		JPH_ASSERT(mConvexRadiusFraction >= 0.0f && mConvexRadiusFraction <= 1.0f);
+		for (int i = 0; i < inNumWheels; ++i)
+		{
+			mWheelShapes.push_back(inWheelShapes[i]);
+			mInnerRadii.push_back(inInnerRadii[i]);
+			mOuterRadii.push_back(inOuterRadii[i]);
+		}
+	}
+
+	// See: VehicleCollisionTester
+	virtual bool					Collide(PhysicsSystem &inPhysicsSystem, const VehicleConstraint &inVehicleConstraint, uint inWheelIndex, RVec3Arg inOrigin, Vec3Arg inDirection, const BodyID &inVehicleBodyID, Body *&outBody, SubShapeID &outSubShapeID, RVec3 &outContactPosition, Vec3 &outContactNormal, float &outSuspensionLength) const override;
+	virtual void					PredictContactProperties(PhysicsSystem &inPhysicsSystem, const VehicleConstraint &inVehicleConstraint, uint inWheelIndex, RVec3Arg inOrigin, Vec3Arg inDirection, const BodyID &inVehicleBodyID, Body *&ioBody, SubShapeID &ioSubShapeID, RVec3 &ioContactPosition, Vec3 &ioContactNormal, float &ioSuspensionLength) const override;
+
+private:
+	float							mConvexRadiusFraction;
+	Array<uint8>					mWheelShapes;
+	Array<float>					mInnerRadii;
+	Array<float>					mOuterRadii;
+};
+
 JPH_NAMESPACE_END

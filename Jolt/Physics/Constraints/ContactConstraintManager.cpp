@@ -5,6 +5,7 @@
 #include <Jolt/Jolt.h>
 
 #include <Jolt/Physics/Constraints/ContactConstraintManager.h>
+#include <Jolt/Physics/Collision/Shape/TireShape.h>
 #include <Jolt/Physics/Constraints/CalculateSolverSteps.h>
 #include <Jolt/Physics/Body/Body.h>
 #include <Jolt/Physics/PhysicsUpdateContext.h>
@@ -19,6 +20,65 @@
 #endif // JPH_DEBUG_RENDERER
 
 JPH_NAMESPACE_BEGIN
+
+// Tire vs voxel. Inner points keep the hard non-penetration row. Outer points
+// (negative depth) disable the normal row entirely (no push-out) and store a
+// compression-derived friction impulse budget so the friction row still has a load.
+// The tread compression is recovered geometrically because the narrow phase keeps
+// the outer depth tiny for speculative stability: c = outer_radius - radial_distance.
+void ContactConstraintManager::sApplyTread(WorldContactPoint &wcp, const Body &a, const Body &b, float dt, Vec3Arg p1, Vec3Arg p2, Vec3Arg normal)
+{
+	// Inner contact keeps hard support (friction uses normal lambda).
+	if (Vec3(p1 - p2).Dot(normal) >= 0.0f)
+		return;
+
+	const Body *wheel = &a;
+	if (a.GetShape()->GetSubType() != EShapeSubType::UserConvex1)
+	{
+		if (b.GetShape()->GetSubType() != EShapeSubType::UserConvex1)
+			return;
+		wheel = &b;
+	}
+	const auto *tire = static_cast<const TireShape *>(wheel->GetShape());
+	float tread_extra = tire->GetOuterRadius() - tire->GetTireRadius();
+	if (tread_extra <= 0.0f)
+		return;
+	Vec3 to_point = Vec3(p2 - wheel->GetCenterOfMassPosition());
+	float c;
+	if (tire->GetInnerShape()->GetSubType() == EShapeSubType::Cylinder)
+	{
+		// Cylinder: only the radial plane compresses, ignore the axle component.
+		Vec3 axle = wheel->GetRotation() * Vec3::sAxisY();
+		Vec3 planar = to_point - axle * to_point.Dot(axle);
+		c = tire->GetOuterRadius() - planar.Length();
+	}
+	else
+		c = tire->GetOuterRadius() - to_point.Length();
+	if (c <= 0.0f)
+		return;
+	wcp.mTreadLoad = 40000.0f * min(c, tread_extra) * dt; // k = 40000 N/m
+	wcp.mNonPenetrationConstraint.Deactivate();
+}
+
+// Only a TireShape against a voxel leaf has a compressible tread.
+static float sTreadDepth(const Body &a, const SubShapeID &id_a, const Body &b, const SubShapeID &id_b, Vec3Arg normal)
+{
+	const Body *wheel = &a, *road = &b;
+	if (a.GetShape()->GetSubType() != EShapeSubType::UserConvex1)
+	{
+		if (b.GetShape()->GetSubType() != EShapeSubType::UserConvex1) return 0;
+		wheel = &b; road = &a;
+	}
+	const auto *tire = static_cast<const TireShape *>(wheel->GetShape());
+	float extra = tire->GetOuterRadius() - tire->GetTireRadius();
+	if (extra <= 0) return 0;
+	SubShapeID remainder;
+	const Shape *leaf = road->GetShape()->GetLeafShape(road == &a ? id_a : id_b, remainder);
+	if (!leaf || leaf->GetSubType() != EShapeSubType::User1) return 0;
+	if (tire->GetInnerShape()->GetSubType() == EShapeSubType::Cylinder)
+		extra *= normal.Cross(wheel->GetRotation() * Vec3::sAxisY()).Length();
+	return extra;
+}
 
 using namespace literals;
 
@@ -747,6 +807,11 @@ JPH_INLINE void ContactConstraintManager::TemplatedCalculateFrictionAndNonPenetr
 		RVec3 p1 = inTransformBody1 * Vec3::sLoadFloat3Unsafe(wcp.mContactPoint->mPosition1);
 		RVec3 p2 = inTransformBody2 * Vec3::sLoadFloat3Unsafe(wcp.mContactPoint->mPosition2);
 		wcp.TemplatedCalculateFrictionAndNonPenetrationConstraintProperties<Type1, Type2>(inDeltaTime, gravity_dt_dot_normal, inBody1, inBody2, ioConstraint.mInvMass1, ioConstraint.mInvMass2, inv_i1, inv_i2, p1, p2, ws_normal, t1, t2, inSettings, min_velocity_for_restitution);
+		if (ioConstraint.mTread > 0)
+		{
+			wcp.mTreadLoad = 0.0f;
+			ContactConstraintManager::sApplyTread(wcp, inBody1, inBody2, inDeltaTime, p1, p2, ws_normal);
+		}
 	}
 }
 
@@ -949,6 +1014,7 @@ void ContactConstraintManager::GetContactsFromCache(ContactAllocator &ioContactA
 			new (&constraint) ContactConstraint();
 			constraint.mBody1 = body1;
 			constraint.mBody2 = body2;
+			constraint.mTread = sTreadDepth(*body1, input_key.GetSubShapeID1(), *body2, input_key.GetSubShapeID2(), world_space_normal);
 			constraint.mSortKey = input_hash;
 			world_space_normal.StoreFloat3(&constraint.mWorldSpaceNormal);
 			constraint.mCombinedFriction = settings.mCombinedFriction;
@@ -1131,6 +1197,7 @@ bool ContactConstraintManager::TemplatedAddContactConstraint(ContactAllocator &i
 		new (&constraint) ContactConstraint();
 		constraint.mBody1 = &inBody1;
 		constraint.mBody2 = &inBody2;
+		constraint.mTread = sTreadDepth(inBody1, inManifold.mSubShapeID1, inBody2, inManifold.mSubShapeID2, inManifold.mWorldSpaceNormal);
 		constraint.mSortKey = key_hash;
 		inManifold.mWorldSpaceNormal.StoreFloat3(&constraint.mWorldSpaceNormal);
 		constraint.mCombinedFriction = settings.mCombinedFriction;
@@ -1223,6 +1290,11 @@ bool ContactConstraintManager::TemplatedAddContactConstraint(ContactAllocator &i
 
 			// Setup velocity constraint
 			wcp.TemplatedCalculateFrictionAndNonPenetrationConstraintProperties<Type1, Type2>(delta_time, gravity_dt_dot_normal, inBody1, inBody2, inv_m1, inv_m2, inv_i1, inv_i2, p1_ws, p2_ws, inManifold.mWorldSpaceNormal, t1, t2, settings, mPhysicsSettings.mMinVelocityForRestitution);
+			if (constraint.mTread > 0)
+			{
+				wcp.mTreadLoad = 0.0f;
+				ContactConstraintManager::sApplyTread(wcp, inBody1, inBody2, delta_time, p1_ws, p2_ws, inManifold.mWorldSpaceNormal);
+			}
 		}
 
 	#ifdef JPH_DEBUG_RENDERER
@@ -1609,7 +1681,10 @@ JPH_INLINE bool ContactConstraintManager::sSolveVelocityConstraint(ContactConstr
 			// Calculate max impulse that can be applied. Note that we're using the non-penetration impulse from the previous iteration here.
 			// We do this because non-penetration is more important so is solved last (the last things that are solved in an iterative solver
 			// contribute the most).
-			float max_lambda_f = ioConstraint.mCombinedFriction * wcp.mNonPenetrationConstraint.GetTotalLambda();
+			// Tire-vs-voxel outer tread points have no normal load (their normal row is disabled),
+			// so they use the compression-derived budget instead of the normal impulse.
+			float normal_load = wcp.mTreadLoad > 0.0f ? wcp.mTreadLoad : wcp.mNonPenetrationConstraint.GetTotalLambda();
+			float max_lambda_f = ioConstraint.mCombinedFriction * normal_load;
 
 			// If the total lambda that we will apply is too large, scale it back
 			if (total_lambda_sq > Square(max_lambda_f))
@@ -1747,7 +1822,7 @@ bool ContactConstraintManager::SolvePositionConstraints(const uint32 *inConstrai
 			// Calculate separation along the normal (negative if interpenetrating)
 			// Allow a little penetration by default (PhysicsSettings::mPenetrationSlop) to avoid jittering between contact/no-contact which wipes out the contact cache and warm start impulses
 			// Clamp penetration to a max PhysicsSettings::mMaxPenetrationDistance so that we don't apply a huge impulse if we're penetrating a lot
-			float separation = max(Vec3(p2 - p1).Dot(ws_normal) + mPhysicsSettings.mPenetrationSlop, -mPhysicsSettings.mMaxPenetrationDistance);
+			float separation = max(Vec3(p2 - p1).Dot(ws_normal) + constraint.mTread + mPhysicsSettings.mPenetrationSlop, -mPhysicsSettings.mMaxPenetrationDistance);
 
 			// Only enforce constraint when separation < 0 (otherwise we're apart)
 			if (separation < 0.0f)

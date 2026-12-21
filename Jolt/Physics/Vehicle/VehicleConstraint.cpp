@@ -1,4 +1,4 @@
-// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
+﻿// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
 // SPDX-FileCopyrightText: 2021 Jorrit Rouwe
 // SPDX-License-Identifier: MIT
 
@@ -181,6 +181,20 @@ void VehicleConstraint::OnStep(const PhysicsStepListenerContext &inContext)
 	// Callback on our controller
 	mController->PreCollide(inContext.mDeltaTime, *inContext.mPhysicsSystem);
 
+	// 物理轮：缓存滚动轴世界方向，并把标量轮速同步为刚体真实自转（滑移/睡眠判定用）。
+	for (Wheel *w : mWheels)
+		if (WheelPW *pw = w->mPhysical)
+		{
+			if (pw->mDetached) continue;
+			// Position 已把轮轴转到上一帧的转向姿态，角速度仍在上一求解步的世界轴上。
+			// 在接触求解之前同步到实际轮轴，保留自旋，禁止旧轴残量产生侧滑。
+			Vec3 axis = pw->mBody->GetRotation() * Vec3::sAxisY();
+			Vec3 carrier = mBody->GetAngularVelocity();
+			float spin = (pw->mBody->GetAngularVelocity() - carrier).Dot(pw->mWorldRight);
+			pw->mWorldRight = axis;
+			pw->mBody->SetAngularVelocityClamped(carrier + axis * spin);
+			w->mAngularVelocity = -spin;
+		}
 	// Calculate if this constraint is active by checking if our main vehicle body is active or any of the bodies we touch are active
 	mIsActive = mBody->IsActive();
 
@@ -194,6 +208,11 @@ void VehicleConstraint::OnStep(const PhysicsStepListenerContext &inContext)
 	{
 		Wheel *w = mWheels[wheel_index];
 		const WheelSettings *settings = w->mSettings;
+
+		// 断轴脱离的轮胎已是独立刚体：不再做悬挂 cast、不更新接触、不施加任何约束力。
+		// 它的碰撞/摩擦由刚体接触自动产生（轮胎在 Moving 层，与地形/碎块都开碰撞）。
+		if (WheelPW *pw = w->mPhysical; pw && pw->mDetached)
+			continue;
 
 		// Calculate suspension origin and direction
 		RVec3 ws_origin = body_transform * settings->mPosition;
@@ -315,15 +334,6 @@ void VehicleConstraint::OnStep(const PhysicsStepListenerContext &inContext)
 	if (mPostStepCallback != nullptr)
 		mPostStepCallback(*this, inContext);
 
-	if (mIsActive)
-        for (Wheel *w : mWheels)
-            if (WheelPW *pw = w->mPhysical)
-            {
-                Vec3 forward, up, right;
-                GetWheelLocalBasis(w, forward, up, right);
-                pw->mBody->SetAngularVelocityClamped(mBody->GetAngularVelocity() - (mBody->GetRotation() * right) * w->GetAngularVelocity());
-            }
-
     // If the wheels are rotating, we don't want to go to sleep yet
 	if (mBody->GetAllowSleeping())
 	{
@@ -352,6 +362,7 @@ void VehicleConstraint::BuildIslands(uint32 inConstraintIndex, IslandBuilder &io
     for (const Wheel *w : mWheels)
         if (const WheelPW *pw = w->mPhysical)
         {
+            if (pw->mDetached) continue; // 脱离轮是独立刚体，靠刚体接触自己链接 island，不再由约束强制链接
             body_ids[num_bodies++] = pw->mBody->GetID();
             needs_to_activate |= !pw->mBody->IsActive();
         }
@@ -553,8 +564,11 @@ void VehicleConstraint::ResetWarmStart()
 {
 	for (Wheel *w : mWheels)
 	{
-		if (w->mPhysical)
+        if (w->mPhysical)
+        {
             for (auto &part : w->mPhysical->mExtra) part.Deactivate();
+            w->mPhysical->mMotor.Deactivate();
+        }
         w->mSuspensionPart.Deactivate();
 		w->mSuspensionMaxUpPart.Deactivate();
 		w->mLongitudinalPart.Deactivate();
@@ -589,7 +603,7 @@ bool VehicleConstraint::SolveVelocityConstraint(float inDeltaTime)
 	// Solve suspension
 	for (Wheel *w : mWheels)
 		if (WheelPW *pw = w->mPhysical)
-            impulse |= pw->Velocity(*mBody);
+            impulse |= pw->Velocity(*mBody, inDeltaTime);
         else if (w->mContactBody != nullptr)
 		{
 			Vec3 neg_contact_normal = -w->mContactNormal;
@@ -685,7 +699,14 @@ void VehicleConstraint::SaveState(StateRecorder &inStream) const
 		inStream.Write(w->mSuspensionLength); // Used by VehicleCollisionTester::PredictContactProperties
 
 		if (w->mPhysical)
-            for (auto &part : w->mPhysical->mExtra) part.SaveState(inStream);
+		{
+			inStream.Write(w->mPhysical->mWorldRight);
+			inStream.Write(w->mPhysical->mDriveTorque);
+			inStream.Write(w->mPhysical->mMotorTargetOmega);
+			inStream.Write(w->mPhysical->mMotorTorqueLimit);
+			w->mPhysical->mMotor.SaveState(inStream);
+			for (auto &part : w->mPhysical->mExtra) part.SaveState(inStream);
+		}
         w->mSuspensionPart.SaveState(inStream);
 		w->mSuspensionMaxUpPart.SaveState(inStream);
 		w->mLongitudinalPart.SaveState(inStream);
@@ -715,7 +736,14 @@ void VehicleConstraint::RestoreState(StateRecorder &inStream)
 		w->mContactBody = nullptr; // No longer valid
 
 		if (w->mPhysical)
-            for (auto &part : w->mPhysical->mExtra) part.RestoreState(inStream);
+		{
+			inStream.Read(w->mPhysical->mWorldRight);
+			inStream.Read(w->mPhysical->mDriveTorque);
+			inStream.Read(w->mPhysical->mMotorTargetOmega);
+			inStream.Read(w->mPhysical->mMotorTorqueLimit);
+			w->mPhysical->mMotor.RestoreState(inStream);
+			for (auto &part : w->mPhysical->mExtra) part.RestoreState(inStream);
+		}
         w->mSuspensionPart.RestoreState(inStream);
 		w->mSuspensionMaxUpPart.RestoreState(inStream);
 		w->mLongitudinalPart.RestoreState(inStream);

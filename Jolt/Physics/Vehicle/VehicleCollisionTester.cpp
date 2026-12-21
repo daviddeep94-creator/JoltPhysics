@@ -132,7 +132,7 @@ namespace
 class WheelShapeContactCollector final : public CollideShapeCollector
 {
 public:
-						WheelShapeContactCollector(PhysicsSystem &inPhysicsSystem, RVec3Arg inBaseOffset, Vec3Arg inDirection, Vec3Arg inUpDirection, float inCosMaxSlopeAngle, float inRadius, float inWheelRadius, float inHalfWidth, Vec3Arg inAxleDirection, bool inIsCylinder, float inNormalOuterRadius) :
+						WheelShapeContactCollector(PhysicsSystem &inPhysicsSystem, RVec3Arg inBaseOffset, Vec3Arg inDirection, Vec3Arg inUpDirection, float inCosMaxSlopeAngle, float inRadius, float inWheelRadius, float inHalfWidth, Vec3Arg inAxleDirection, bool inIsCylinder, float inNormalOuterRadius, bool inNoSlopeFilter = false) :
 		mPhysicsSystem(inPhysicsSystem),
 		mBaseOffset(inBaseOffset),
 		mDirection(inDirection),
@@ -144,6 +144,7 @@ public:
 		mAxleDirection(inAxleDirection),
 		mIsCylinder(inIsCylinder),
 		mNormalOuterRadius(inNormalOuterRadius),
+		mNoSlopeFilter(inNoSlopeFilter),
 		mInnerRadiusSqTol(Square(inRadius) + 1.0e-4f),
 		mWheelRadiusSq(Square(inWheelRadius)),
 		mOuterRadiusSq(Square(inNormalOuterRadius)),
@@ -186,7 +187,9 @@ public:
 			if (axis_len > 1.0e-6f)
 			{
 				radial_normal = axis / axis_len;
-				radial_ok = radial_normal.Dot(mUpDirection) > mCosMaxSlopeAngle;
+				// 物理轮胎与任意方向物体碰撞（撞墙、翻车顶面、侧面路沿），不做斜坡拒绝：
+				// 法线恒为体素→轮胎中心的完整三维向量（不去任何分量）。
+				radial_ok = mNoSlopeFilter || radial_normal.Dot(mUpDirection) > mCosMaxSlopeAngle;
 			}
 		}
 
@@ -216,9 +219,14 @@ public:
 		}
 		else
 		{
-			normal = (suspension_length * mDirection - (rel - axle_offset * mAxleDirection)) / mWheelRadius;
-			if (normal.Dot(mUpDirection) <= mCosMaxSlopeAngle)
-				return;
+			if (mNoSlopeFilter && radial_ok)
+				normal = radial_normal;
+			else
+			{
+				normal = (suspension_length * mDirection - (rel - axle_offset * mAxleDirection)) / mWheelRadius;
+				if (!mNoSlopeFilter && normal.Dot(mUpDirection) <= mCosMaxSlopeAngle)
+					return;
+			}
 		}
 
 		// 选悬挂最短的支撑点：把轮子顶得最高的那个，不是穿透最深的棱角。
@@ -243,6 +251,7 @@ public:
 	Vec3				mAxleDirection;
 	bool				mIsCylinder;
 	float				mNormalOuterRadius;
+	bool				mNoSlopeFilter;
 	// 半径平方预计算（构造时算一次，AddHit 每个体素直接读，避免逐格重复 Square）。
 	float				mInnerRadiusSqTol;
 	float				mWheelRadiusSq;
@@ -427,6 +436,96 @@ void VehicleCollisionTesterCastCylinder::PredictContactProperties(PhysicsSystem 
 		// If the normal is pointing away we assume there's no collision anymore
 		ioSuspensionLength = wheel_settings->mSuspensionMaxLength;
 	}
+}
+
+bool VehicleCollisionTesterCastPhysicalWheel::Collide(PhysicsSystem &inPhysicsSystem, const VehicleConstraint &inVehicleConstraint, uint inWheelIndex, RVec3Arg inOrigin, Vec3Arg inDirection, const BodyID &inVehicleBodyID, Body *&outBody, SubShapeID &outSubShapeID, RVec3 &outContactPosition, Vec3 &outContactNormal, float &outSuspensionLength) const
+{
+	const DefaultBroadPhaseLayerFilter default_broadphase_layer_filter = inPhysicsSystem.GetDefaultBroadPhaseLayerFilter(mObjectLayer);
+	const BroadPhaseLayerFilter &broadphase_layer_filter = mBroadPhaseLayerFilter != nullptr? *mBroadPhaseLayerFilter : default_broadphase_layer_filter;
+
+	const DefaultObjectLayerFilter default_object_layer_filter = inPhysicsSystem.GetDefaultLayerFilter(mObjectLayer);
+	const ObjectLayerFilter &object_layer_filter = mObjectLayerFilter != nullptr? *mObjectLayerFilter : default_object_layer_filter;
+
+	// 物理轮与任意方向物体碰撞：用车辆碰撞组过滤同车 body（底盘 + 其它轮），其余全部参与。
+	const Wheel *wheel = inVehicleConstraint.GetWheel(inWheelIndex);
+	class PhysicalWheelFilter final : public BodyFilter
+	{
+	public:
+		PhysicalWheelFilter(const VehicleConstraint &v, const BodyFilter *f) : vehicle(v), filter(f) { }
+		bool ShouldCollide(const BodyID &id) const override { return !filter || filter->ShouldCollide(id); }
+		bool ShouldCollideLocked(const Body &body) const override
+		{
+			return vehicle.GetVehicleBody()->GetCollisionGroup().CanCollide(body.GetCollisionGroup())
+				&& (!filter || filter->ShouldCollideLocked(body));
+		}
+		const VehicleConstraint &vehicle;
+		const BodyFilter *filter;
+	} physical_filter(inVehicleConstraint, mBodyFilter);
+	const IgnoreSingleBodyFilter default_body_filter(inVehicleBodyID);
+	const BodyFilter &body_filter = wheel->mPhysical? static_cast<const BodyFilter &>(physical_filter) : (mBodyFilter? *mBodyFilter : default_body_filter);
+
+	const WheelSettings *wheel_settings = wheel->GetSettings();
+	bool is_cylinder = inWheelIndex < mWheelShapes.size() && mWheelShapes[inWheelIndex] == 0;
+	float inner_radius = inWheelIndex < mInnerRadii.size() && mInnerRadii[inWheelIndex] > 0.0f? mInnerRadii[inWheelIndex] : wheel_settings->mRadius;
+	float outer_radius = inWheelIndex < mOuterRadii.size()? mOuterRadii[inWheelIndex] : 0.0f;
+	float half_width = 0.5f * wheel_settings->mWidth;
+	float convex_radius = min(half_width, inner_radius) * mConvexRadiusFraction;
+
+	// 查询形状：圆柱沿 Y 轴，球体用内圈半径。
+	RMat44 shape_transform;
+	Shape *query_shape = nullptr;
+	CylinderShape cylinder(half_width, inner_radius, convex_radius);
+	cylinder.SetEmbedded();
+	SphereShape sphere(inner_radius);
+	sphere.SetEmbedded();
+	if (is_cylinder)
+	{
+		shape_transform = inVehicleConstraint.GetWheelWorldTransform(inWheelIndex, Vec3::sAxisY(), Vec3::sAxisX());
+		shape_transform.SetTranslation(inOrigin);
+		query_shape = &cylinder;
+	}
+	else
+	{
+		shape_transform = RMat44::sTranslation(inOrigin);
+		query_shape = &sphere;
+	}
+
+	// 轮轴方向（圆柱法线去宽分量用；球体忽略）。
+	Vec3 axle_direction = shape_transform.Multiply3x3(Vec3::sAxisY());
+
+	CollideShapeSettings settings;
+	settings.mMaxSeparationDistance = wheel->mPhysical? 0.02f : wheel_settings->mSuspensionMaxLength;
+	settings.mQueryOnly = true;
+
+	// mNoSlopeFilter=true：轮胎与任意方向物体碰撞，法线 = 体素→轮胎中心完整三维（不去分量）。
+	WheelShapeContactCollector collector(inPhysicsSystem, inOrigin, inDirection, Vec3::sAxisY(), 0.0f, inner_radius, inner_radius, half_width, axle_direction, is_cylinder, outer_radius, true);
+	inPhysicsSystem.GetNarrowPhaseQueryNoLock().CollideShape(query_shape, Vec3::sOne(), shape_transform, settings, inOrigin, collector, broadphase_layer_filter, object_layer_filter, body_filter);
+	if (collector.mBody == nullptr)
+		return false;
+
+	outBody = const_cast<Body *>(collector.mBody);
+	outSubShapeID = collector.mSubShapeID2;
+	outContactPosition = collector.mContactPosition;
+	outContactNormal = collector.GetContactNormal();
+	outSuspensionLength = Clamp(collector.mSuspensionLength, 0.0f, wheel_settings->mSuspensionMaxLength);
+
+	return true;
+}
+
+void VehicleCollisionTesterCastPhysicalWheel::PredictContactProperties(PhysicsSystem &inPhysicsSystem, const VehicleConstraint &inVehicleConstraint, uint inWheelIndex, RVec3Arg inOrigin, Vec3Arg inDirection, const BodyID &inVehicleBodyID, Body *&ioBody, SubShapeID &ioSubShapeID, RVec3 &ioContactPosition, Vec3 &ioContactNormal, float &ioSuspensionLength) const
+{
+	// 物理轮走最短悬挂，预测只按无穷平面对齐接触点（与 CastCylinder 同口径）。
+	const WheelSettings *wheel_settings = inVehicleConstraint.GetWheel(inWheelIndex)->GetSettings();
+	float d_dot_n = inDirection.Dot(ioContactNormal);
+	if (d_dot_n < -1.0e-6f)
+	{
+		float oc_dot_n = Vec3(ioContactPosition - inOrigin).Dot(ioContactNormal);
+		float fraction = oc_dot_n / d_dot_n;
+		ioContactPosition = inOrigin + fraction * inDirection;
+		ioSuspensionLength = Clamp(fraction, 0.0f, wheel_settings->mSuspensionMaxLength);
+	}
+	else
+		ioSuspensionLength = wheel_settings->mSuspensionMaxLength;
 }
 
 JPH_NAMESPACE_END

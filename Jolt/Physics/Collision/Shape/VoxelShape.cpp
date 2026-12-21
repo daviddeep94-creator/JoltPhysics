@@ -9,6 +9,7 @@
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/CompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/PolyhedronSubmergedVolumeCalculator.h>
+#include <Jolt/Physics/Collision/Shape/TireShape.h>
 #include <Jolt/Physics/Collision/CollisionDispatch.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
@@ -3731,41 +3732,39 @@ const VoxelMaterial *VoxelShape::sGetVoxelMaterial(uint inId)
 // 所以体素形状可以按"接触发生在哪一格"取该格方块的摩擦/弹性。
 // 组合规则与 Jolt 默认保持同形（摩擦取几何平均、弹性取较大值），只是把取值来源换成材质。
 
+/// 取"这一侧"的逐体素材质：接触叶子必须是挂了材质数据的 VoxelShape，否则 nullptr（退回 Body 的值）。
+/// ★ 顶层形状可能是复合体（地形分块 = MutableCompoundShape 包 16³ VoxelShape 子形状）：
+///   必须先 GetLeafShape 剥到叶子 VoxelShape 和它自己的 SubShapeID，只看顶层子类型会漏判，
+///   退回 Body 摩擦（地形默认 0.2）⇒ 轮胎/碎块的材质摩擦全部失效。
+static const VoxelMaterial *sVoxelMaterialOf(const Body &inBody, const SubShapeID &inSubShapeID)
+{
+	const Shape *shape = inBody.GetShape();
+	if (shape == nullptr)
+		return nullptr;
+	SubShapeID remainder;
+	const Shape *leaf = shape->GetLeafShape(inSubShapeID, remainder);
+	if (leaf == nullptr || leaf->GetSubType() != EShapeSubType::User1)
+		return nullptr;
+	const VoxelShape *voxel = static_cast<const VoxelShape *>(leaf);
+	if (!voxel->HasMaterialData())
+		return nullptr;
+	uint x, y, z;
+	voxel->DecodeSubShapeID(remainder, x, y, z);
+	uint id = voxel->GetMaterialId(int(x), int(y), int(z));
+	return id != 0 ? VoxelShape::sGetVoxelMaterial(id) : nullptr;
+}
+
 /// 取"这一侧"的摩擦：体素形状且挂了材质数据 ⇒ 用该格方块的摩擦；否则用 Body 的值
 static float sVoxelFrictionOf(const Body &inBody, const SubShapeID &inSubShapeID)
 {
-	const Shape *shape = inBody.GetShape();
-	if (shape != nullptr && shape->GetSubType() == EShapeSubType::User1)
-	{
-		const VoxelShape *voxel = static_cast<const VoxelShape *>(shape);
-		if (voxel->HasMaterialData())
-		{
-			uint x, y, z;
-			voxel->DecodeSubShapeID(inSubShapeID, x, y, z);
-			uint id = voxel->GetMaterialId(int(x), int(y), int(z));
-			if (id != 0)
-				return VoxelShape::sGetVoxelMaterial(id)->mFriction;
-		}
-	}
-	return inBody.GetFriction();
+	const VoxelMaterial *material = sVoxelMaterialOf(inBody, inSubShapeID);
+	return material != nullptr ? material->mFriction : inBody.GetFriction();
 }
 
 static float sVoxelRestitutionOf(const Body &inBody, const SubShapeID &inSubShapeID)
 {
-	const Shape *shape = inBody.GetShape();
-	if (shape != nullptr && shape->GetSubType() == EShapeSubType::User1)
-	{
-		const VoxelShape *voxel = static_cast<const VoxelShape *>(shape);
-		if (voxel->HasMaterialData())
-		{
-			uint x, y, z;
-			voxel->DecodeSubShapeID(inSubShapeID, x, y, z);
-			uint id = voxel->GetMaterialId(int(x), int(y), int(z));
-			if (id != 0)
-				return VoxelShape::sGetVoxelMaterial(id)->mRestitution;
-		}
-	}
-	return inBody.GetRestitution();
+	const VoxelMaterial *material = sVoxelMaterialOf(inBody, inSubShapeID);
+	return material != nullptr ? material->mRestitution : inBody.GetRestitution();
 }
 
 static float sCombineFrictionVoxel(const Body &inBody1, const SubShapeID &inSubShapeID1,
@@ -4414,6 +4413,92 @@ void VoxelShape::sCollideConvexVsVoxel(const Shape *inShape1, const Shape *inSha
 			SubShapeIDCreator cell_id = voxel->EncodeSubShapeID(inSubShapeIDCreator2, uint(inX), uint(inY), uint(inZ));
 			CollisionDispatch::sCollideShapeVsShape(inShape1, unit_box, inScale1, inCellScale, inCenterOfMassTransform1, inCellTransform, inSubShapeIDCreator1, cell_id, inCollideShapeSettings, out_collector, inShapeFilter);
 		});
+}
+
+void VoxelShape::sCollideTireVsVoxel(const Shape *inShape1, const Shape *inShape2, Vec3Arg inScale1, Vec3Arg inScale2, Mat44Arg inCenterOfMassTransform1, Mat44Arg inCenterOfMassTransform2, const SubShapeIDCreator &inSubShapeIDCreator1, const SubShapeIDCreator &inSubShapeIDCreator2, const CollideShapeSettings &inCollideShapeSettings, CollideShapeCollector &ioCollector, const ShapeFilter &inShapeFilter)
+{
+	sNarrowPhaseTimer narrow_phase_timer;
+	const VoxelShape *voxel = static_cast<const VoxelShape *>(inShape2);
+	const TireShape *tire = static_cast<const TireShape *>(inShape1);
+	const ConvexShape *inner = tire->GetInnerShape();
+
+	if (voxel->GetNumSolidVoxels() == 0)
+		return;
+
+	StepPairRecord *pair_record = inCollideShapeSettings.mQueryOnly ? nullptr : sStepPairClaim(inShape1, inShape2);
+	VoxelStrengthSumCollector strength_collector(ioCollector, nullptr, voxel, pair_record);
+	CollideShapeCollector &out_collector = strength_collector;
+
+	Vec3 tire_center = inCenterOfMassTransform1.GetTranslation();
+	CollideShapeSettings contact_settings = inCollideShapeSettings;
+	contact_settings.mCollectFacesMode = ECollectFacesMode::NoFaces;
+	// 外圈余量并入分离容差：外圈范围内的体素都返回一个接触。每个体素各自输出接触点与
+	// 暴露面法线，不在本函数里合并法线，全部交给求解器逐点求解（含法向与摩擦）。
+	float tread_extra = max(0.0f, tire->GetOuterRadius() - tire->GetTireRadius());
+	contact_settings.mMaxSeparationDistance += tread_extra * abs(inScale1.GetX());
+	AABox tire_world_bounds = inShape1->GetWorldSpaceBounds(inCenterOfMassTransform1, inScale1);
+	tire_world_bounds.ExpandBy(Vec3::sReplicate(inCollideShapeSettings.mMaxSeparationDistance));
+	Mat44 voxel_com2 = voxel->sToGrid(inCenterOfMassTransform2, inScale2);
+	AABox local_box = sWorldBoxToVoxelLocal(tire_world_bounds, voxel_com2, inScale2);
+	voxel->RecordDebugQueryBox(local_box);
+
+	const BoxShape *unit_box = sGetUnitBox();
+
+	voxel->sVisitSolidVoxelsInBox(local_box, inScale2, voxel_com2,
+		[&](int inX, int inY, int inZ, const Mat44 &inCellTransform, Vec3 inCellScale)
+		{
+			if (out_collector.ShouldEarlyOut()) return;
+			SubShapeIDCreator cell_id = voxel->EncodeSubShapeID(inSubShapeIDCreator2, uint(inX), uint(inY), uint(inZ));
+			struct DepthCollector final : CollideShapeCollector
+			{
+				float mDepth = -FLT_MAX;
+				Vec3 mOn2;
+				virtual void AddHit(const CollideShapeResult &inResult) override
+				{
+					if (inResult.mPenetrationDepth > mDepth)
+					{
+						mDepth = inResult.mPenetrationDepth;
+						mOn2 = inResult.mContactPointOn2;
+					}
+				}
+			} depth_collector;
+			CollisionDispatch::sCollideShapeVsShape(inner, unit_box, inScale1, inCellScale, inCenterOfMassTransform1, inCellTransform, inSubShapeIDCreator1, cell_id, contact_settings, depth_collector, inShapeFilter);
+
+			if (depth_collector.mDepth < -contact_settings.mMaxSeparationDistance) return;
+			Vec3 to_tire = inCenterOfMassTransform2.Multiply3x3Transposed(tire_center - inCellTransform.GetTranslation());
+
+			// 该体素朝轮胎一侧的真实暴露面法线：逐点直接交给求解器，不跨体素合并。
+			// 体素是轴对齐立方体：平顶格只露 +Y，台阶/墙格露侧面。
+			Vec3 local_normal = Vec3::sZero();
+			if (!voxel->IsSolid(inX + 1, inY, inZ) && to_tire.GetX() > 0.0f) local_normal += Vec3::sAxisX();
+			if (!voxel->IsSolid(inX - 1, inY, inZ) && to_tire.GetX() < 0.0f) local_normal -= Vec3::sAxisX();
+			if (!voxel->IsSolid(inX, inY + 1, inZ) && to_tire.GetY() > 0.0f) local_normal += Vec3::sAxisY();
+			if (!voxel->IsSolid(inX, inY - 1, inZ) && to_tire.GetY() < 0.0f) local_normal -= Vec3::sAxisY();
+			if (!voxel->IsSolid(inX, inY, inZ + 1) && to_tire.GetZ() > 0.0f) local_normal += Vec3::sAxisZ();
+			if (!voxel->IsSolid(inX, inY, inZ - 1) && to_tire.GetZ() < 0.0f) local_normal -= Vec3::sAxisZ();
+			if (local_normal.IsNearZero()) return;
+			Vec3 normal = inCenterOfMassTransform2.Multiply3x3(local_normal).Normalized();
+
+			// 内圈真实穿透 → 正 depth（硬支撑，Jolt 非穿透约束）。
+			// 外圈未穿透内圈 → 负 depth = -c，c 是外圈压缩量（0..tread_extra）：
+			// CCM 的 tread 分支读 -compression 得 c 作为法向载荷，且禁用推离行。
+			float depth;
+			if (depth_collector.mDepth > 0.0f)
+				depth = depth_collector.mDepth;
+			else
+			{
+				float c = tread_extra + depth_collector.mDepth; // 内圈分离量 → 外圈压缩量
+				if (c <= 0.0f) return; // 连外圈都没碰到
+				// 外圈点保持极小负 depth：speculative 稳定，真实压缩量由 CCM 几何重算。
+				depth = -min(0.0001f, tread_extra * 0.25f);
+			}
+
+			// 接触点用该体素真实最近点；mPenetrationAxis = -normal，contact normal = normal。
+			Vec3 point = depth_collector.mOn2;
+			out_collector.AddHit(CollideShapeResult(point - normal * depth, point, -normal, depth,
+				inSubShapeIDCreator1.GetID(), cell_id.GetID(), inShapeFilter.mBodyID2));
+		});
+
 }
 
 void VoxelShape::sCollideVoxelVsVoxel(const Shape *inShape1, const Shape *inShape2, Vec3Arg inScale1, Vec3Arg inScale2, Mat44Arg inCenterOfMassTransform1, Mat44Arg inCenterOfMassTransform2, const SubShapeIDCreator &inSubShapeIDCreator1, const SubShapeIDCreator &inSubShapeIDCreator2, const CollideShapeSettings &inCollideShapeSettings, CollideShapeCollector &ioCollector, const ShapeFilter &inShapeFilter)

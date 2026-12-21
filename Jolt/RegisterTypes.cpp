@@ -1,4 +1,4 @@
-// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
+﻿// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
 // SPDX-FileCopyrightText: 2021 Jorrit Rouwe
 // SPDX-License-Identifier: MIT
 
@@ -22,6 +22,7 @@
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/VoxelShape.h>
+#include <Jolt/Physics/Collision/Shape/TireShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/MutableCompoundShape.h>
@@ -126,6 +127,9 @@ void RegisterTypesInternal(uint64 inVersionID)
 	HeightFieldShape::sRegister();
 	SoftBodyShape::sRegister();
 	VoxelShape::sRegister();
+
+	// 轮胎形状：必须在 VoxelShape 注册之后，覆盖「轮胎(UserConvex1) × 体素」为专用法线合并
+	TireShape::sRegister();
 
 	// Register these last because their collision functions are simple so we want to execute them first (register them in reverse order of collision complexity)
 	RotatedTranslatedShape::sRegister();

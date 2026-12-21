@@ -1,4 +1,4 @@
-// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
+﻿// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
 // SPDX-FileCopyrightText: 2021 Jorrit Rouwe
 // SPDX-License-Identifier: MIT
 
@@ -277,6 +277,33 @@ void WheeledVehicleController::PostCollide(float inDeltaTime, PhysicsSystem &inP
 	{
 		WheelWV *w = static_cast<WheelWV *>(wheels[wheel_index]);
 		w->Update(wheel_index, inDeltaTime, mConstraint);
+	}
+
+	// 物理轮电机驱动：实体刚体轮胎通过 Jolt 角度电机约束连到车身，绕过引擎/差速耦合方程。
+	// 电机是速度目标 + 扭矩上限；轮胎转得动时扭矩主要加速轮胎，转不动时约束把扭矩传给车身。
+	// 车身只承受电机约束反力与悬挂/导向约束，切向力仍来自轮胎刚体与地面的真实接触摩擦。
+	if (!wheels.empty() && wheels.front()->mPhysical != nullptr)
+	{
+		for (uint wheel_index = 0, num_wheels = (uint)wheels.size(); wheel_index < num_wheels; ++wheel_index)
+		{
+			WheelWV *w = static_cast<WheelWV *>(wheels[wheel_index]);
+			if (!w->mPhysical || w->mPhysical->mDetached) continue;
+
+			// 滑移率曲线：按本步真实滑移率查曲线得到摩擦系数，写到轮胎刚体。
+			// 接触约束在本步求解前已按刚体摩擦建好，故新系数下一步生效（一帧延迟，不影响稳定性）。
+			w->mPhysical->UpdateFriction();
+
+			// 电机：forward ∈ [-1,1] 决定目标相对角速度方向与大小，mDriveTorque 是扭矩上限。
+			float target_omega = -mForwardInput * (mEngine.mMaxRPM / VehicleEngine::cAngularVelocityToRPM);
+			w->mPhysical->ApplyMotor(target_omega, w->mPhysical->mDriveTorque);
+
+			// 刹车/手刹：真实制动预算在 WheelPW::Velocity 中只作用于轮胎自转。
+			float brake_torque = mBrakeInput * w->GetSettings()->mMaxBrakeTorque + mHandBrakeInput * w->GetSettings()->mMaxHandBrakeTorque;
+			w->mPhysical->mBrakeBudget = brake_torque * inDeltaTime;
+			w->mPhysical->mBrakeImpulse = 0;
+		}
+		mPreviousDeltaTime = inDeltaTime;
+		return;
 	}
 
 	// In auto transmission mode, don't accelerate the engine when switching gears
@@ -664,6 +691,12 @@ bool WheeledVehicleController::SolveLongitudinalAndLateralConstraints(float inDe
 	uint wheel_index = 0;
 	for (Wheel *w_base : mConstraint.GetWheels())
 	{
+		// 物理轮：切向力全部来自轮胎刚体的真实接触摩擦，控制器不再叠加虚拟轮摩擦约束。
+		if (w_base->mPhysical != nullptr)
+		{
+			++wheel_index;
+			continue;
+		}
 		if (w_base->HasContact())
 		{
 			WheelWV *w = static_cast<WheelWV *>(w_base);
@@ -726,6 +759,11 @@ bool WheeledVehicleController::SolveLongitudinalAndLateralConstraints(float inDe
 	wheel_index = 0;
 	for (Wheel *w_base : mConstraint.GetWheels())
 	{
+		if (w_base->mPhysical != nullptr)
+		{
+			++wheel_index;
+			continue;
+		}
 		if (w_base->HasContact())
 		{
 			WheelWV *w = static_cast<WheelWV *>(w_base);
