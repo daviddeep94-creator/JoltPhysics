@@ -6,6 +6,7 @@
 
 #include <Jolt/Physics/Constraints/ContactConstraintManager.h>
 #include <Jolt/Physics/Collision/Shape/TireShape.h>
+#include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Constraints/CalculateSolverSteps.h>
 #include <Jolt/Physics/Body/Body.h>
 #include <Jolt/Physics/PhysicsUpdateContext.h>
@@ -118,7 +119,7 @@ void ContactConstraintManager::WorldContactPoint::CalculateNonPenetrationConstra
 }
 
 template <EMotionType Type1, EMotionType Type2>
-JPH_INLINE void ContactConstraintManager::WorldContactPoint::TemplatedCalculateFrictionAndNonPenetrationConstraintProperties(float inDeltaTime, float inGravityDeltaTimeDotNormal, const Body &inBody1, const Body &inBody2, float inInvM1, float inInvM2, Mat44Arg inInvI1, Mat44Arg inInvI2, RVec3Arg inWorldSpacePosition1, RVec3Arg inWorldSpacePosition2, Vec3Arg inWorldSpaceNormal, Vec3Arg inWorldSpaceTangent1, Vec3Arg inWorldSpaceTangent2, const ContactSettings &inSettings, float inMinVelocityForRestitution, float inTreadDepth, float inSpeculativeDistance)
+JPH_INLINE void ContactConstraintManager::WorldContactPoint::TemplatedCalculateFrictionAndNonPenetrationConstraintProperties(float inDeltaTime, float inGravityDeltaTimeDotNormal, const Body &inBody1, const Body &inBody2, float inInvM1, float inInvM2, Mat44Arg inInvI1, Mat44Arg inInvI2, RVec3Arg inWorldSpacePosition1, RVec3Arg inWorldSpacePosition2, Vec3Arg inWorldSpaceNormal, Vec3Arg inWorldSpaceTangent1, Vec3Arg inWorldSpaceTangent2, const ContactSettings &inSettings, float inMinVelocityForRestitution, float inTreadDepth)
 {
 	JPH_DET_LOG("TemplatedCalculateFrictionAndNonPenetrationConstraintProperties: p1: " << inWorldSpacePosition1 << " p2: " << inWorldSpacePosition2
 		<< " normal: " << inWorldSpaceNormal << " tangent1: " << inWorldSpaceTangent1 << " tangent2: " << inWorldSpaceTangent2
@@ -199,7 +200,7 @@ JPH_INLINE void ContactConstraintManager::WorldContactPoint::TemplatedCalculateF
 	}
 
 	mTreadCompression = inTreadDepth > 0.0f ? Clamp(1.0f + penetration / inTreadDepth, 0.0f, 1.0f) : 0.0f;
-	if (inTreadDepth > 0.0f && penetration < -inSpeculativeDistance)
+	if (inTreadDepth > 0.0f && penetration < 0.0f)
 		mNonPenetrationConstraint.Deactivate();
 	else
 	{
@@ -214,9 +215,27 @@ JPH_INLINE void ContactConstraintManager::WorldContactPoint::TemplatedCalculateF
 	}
 	if (inTreadDepth > 0.0f)
 	{
-		RVec3 road = inBody1.GetShape()->GetSubType() == EShapeSubType::UserConvex1 ? inWorldSpacePosition2 : inWorldSpacePosition1;
-		r1 = Vec3(road - inBody1.GetCenterOfMassPosition());
-		r2 = Vec3(road - inBody2.GetCenterOfMassPosition());
+		const bool tire1 = inBody1.GetShape()->GetSubType() == EShapeSubType::UserConvex1;
+		const Body &wheel = tire1 ? inBody1 : inBody2;
+		const Body &road = tire1 ? inBody2 : inBody1;
+		const auto *tire = static_cast<const TireShape *>(wheel.GetShape());
+		// The center ray exits the voxel through its dominant local axis. Share the
+		// rolling arm on that face without changing the radial contact normal.
+		const Quat rotation = road.GetRotation();
+		const Vec3 local = rotation.Conjugated() * (tire1 ? inWorldSpaceNormal : -inWorldSpaceNormal);
+		const int axis = local.Abs().GetHighestComponentIndex();
+		const Vec3 face = axis == 0 ? Vec3::sAxisX() : axis == 1 ? Vec3::sAxisY() : Vec3::sAxisZ();
+		Vec3 arm = (rotation * face) * (Sign(local[axis]) * tire->GetTireRadius());
+		const RVec3 point = tire1 ? inWorldSpacePosition2 : inWorldSpacePosition1;
+		if (tire->GetInnerShape()->GetSubType() == EShapeSubType::Cylinder)
+		{
+			// An end cap has no single rolling point. Keep its actual lever arm.
+			const Vec3 axle = wheel.GetRotation() * Vec3::sAxisY();
+			if (abs(arm.Dot(axle)) > static_cast<const CylinderShape *>(tire->GetInnerShape())->GetHalfHeight())
+				arm = Vec3(point - wheel.GetCenterOfMassPosition());
+		}
+		r1 = tire1 ? arm : Vec3(point - inBody1.GetCenterOfMassPosition());
+		r2 = tire1 ? Vec3(point - inBody2.GetCenterOfMassPosition()) : arm;
 	}
 
 	// Calculate friction part
@@ -838,7 +857,7 @@ JPH_INLINE void ContactConstraintManager::TemplatedCalculateFrictionAndNonPenetr
 	{
 		RVec3 p1 = inTransformBody1 * Vec3::sLoadFloat3Unsafe(wcp.mContactPoint->mPosition1);
 		RVec3 p2 = inTransformBody2 * Vec3::sLoadFloat3Unsafe(wcp.mContactPoint->mPosition2);
-		wcp.TemplatedCalculateFrictionAndNonPenetrationConstraintProperties<Type1, Type2>(inDeltaTime, gravity_dt_dot_normal, inBody1, inBody2, ioConstraint.mInvMass1, ioConstraint.mInvMass2, inv_i1, inv_i2, p1, p2, ws_normal, t1, t2, inSettings, min_velocity_for_restitution, ioConstraint.mTread, mPhysicsSettings.mSpeculativeContactDistance);
+		wcp.TemplatedCalculateFrictionAndNonPenetrationConstraintProperties<Type1, Type2>(inDeltaTime, gravity_dt_dot_normal, inBody1, inBody2, ioConstraint.mInvMass1, ioConstraint.mInvMass2, inv_i1, inv_i2, p1, p2, ws_normal, t1, t2, inSettings, min_velocity_for_restitution, ioConstraint.mTread);
 	}
 }
 
@@ -1316,7 +1335,7 @@ bool ContactConstraintManager::TemplatedAddContactConstraint(ContactAllocator &i
 			wcp.mContactPoint = &cp;
 
 			// Setup velocity constraint
-			wcp.TemplatedCalculateFrictionAndNonPenetrationConstraintProperties<Type1, Type2>(delta_time, gravity_dt_dot_normal, inBody1, inBody2, inv_m1, inv_m2, inv_i1, inv_i2, p1_ws, p2_ws, inManifold.mWorldSpaceNormal, t1, t2, settings, mPhysicsSettings.mMinVelocityForRestitution, constraint.mTread, mPhysicsSettings.mSpeculativeContactDistance);
+			wcp.TemplatedCalculateFrictionAndNonPenetrationConstraintProperties<Type1, Type2>(delta_time, gravity_dt_dot_normal, inBody1, inBody2, inv_m1, inv_m2, inv_i1, inv_i2, p1_ws, p2_ws, inManifold.mWorldSpaceNormal, t1, t2, settings, mPhysicsSettings.mMinVelocityForRestitution, constraint.mTread);
 		}
 		if (constraint.mTread > 0.0f) mHasTread.store(true, memory_order_relaxed);
 

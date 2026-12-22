@@ -152,6 +152,7 @@ public:
 	{
 	}
 
+	bool mPhysicalTire = false;
 	virtual void		AddHit(const CollideShapeResult &inResult) override
 	{
 		BodyLockRead lock(mPhysicsSystem.GetBodyLockInterfaceNoLock(), inResult.mBodyID2);
@@ -161,6 +162,25 @@ public:
 			return;
 
 		RVec3 contact_position = mBaseOffset + inResult.mContactPointOn2;
+		if (mNoSlopeFilter && mPhysicalTire)
+		{
+			// The physical wheel is queried at its actual center. Do not reconstruct a
+			// second gap from a projection along the suspension axis.
+			const float gap = -inResult.mPenetrationDepth;
+			const Vec3 normal = -inResult.mPenetrationAxis.Normalized();
+			const float weight = max(0.0f, mNormalOuterRadius - mRadius - max(0.0f, gap));
+			mNormalAccum += normal * weight;
+			mNormalWeight += weight;
+			if (mBody == nullptr || gap < mSuspensionLength)
+			{
+				mBody = body;
+				mSubShapeID2 = inResult.mSubShapeID2;
+				mContactPosition = contact_position;
+				mContactNormal = normal;
+				mSuspensionLength = gap;
+			}
+			return;
+		}
 		Vec3 rel = Vec3(contact_position - mBaseOffset);
 		float along = rel.Dot(mDirection);
 
@@ -471,14 +491,19 @@ bool VehicleCollisionTesterCastPhysicalWheel::Collide(PhysicsSystem &inPhysicsSy
 	float half_width = 0.5f * wheel_settings->mWidth;
 	float convex_radius = min(half_width, inner_radius) * mConvexRadiusFraction;
 
-	// 查询形状：圆柱沿 Y 轴，球体用内圈半径。
+	// Use the actual TireShape so voxel queries share the rigid body's center-line contacts.
 	RMat44 shape_transform;
-	Shape *query_shape = nullptr;
+	const Shape *query_shape = nullptr;
 	CylinderShape cylinder(half_width, inner_radius, convex_radius);
 	cylinder.SetEmbedded();
 	SphereShape sphere(inner_radius);
 	sphere.SetEmbedded();
-	if (is_cylinder)
+	if (wheel->mPhysical)
+	{
+		query_shape = wheel->mPhysical->mBody->GetShape();
+		shape_transform = wheel->mPhysical->mBody->GetCenterOfMassTransform();
+	}
+	else if (is_cylinder)
 	{
 		shape_transform = inVehicleConstraint.GetWheelWorldTransform(inWheelIndex, Vec3::sAxisY(), Vec3::sAxisX());
 		shape_transform.SetTranslation(inOrigin);
@@ -499,6 +524,7 @@ bool VehicleCollisionTesterCastPhysicalWheel::Collide(PhysicsSystem &inPhysicsSy
 
 	// mNoSlopeFilter=true：轮胎与任意方向物体碰撞，法线 = 体素→轮胎中心完整三维（不去分量）。
 	WheelShapeContactCollector collector(inPhysicsSystem, inOrigin, inDirection, Vec3::sAxisY(), 0.0f, inner_radius, inner_radius, half_width, axle_direction, is_cylinder, outer_radius, true);
+	collector.mPhysicalTire = wheel->mPhysical != nullptr;
 	inPhysicsSystem.GetNarrowPhaseQueryNoLock().CollideShape(query_shape, Vec3::sOne(), shape_transform, settings, inOrigin, collector, broadphase_layer_filter, object_layer_filter, body_filter);
 	if (collector.mBody == nullptr)
 		return false;

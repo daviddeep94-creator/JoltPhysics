@@ -10,6 +10,7 @@
 #include <Jolt/Physics/Collision/Shape/CompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/PolyhedronSubmergedVolumeCalculator.h>
 #include <Jolt/Physics/Collision/Shape/TireShape.h>
+#include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/CollisionDispatch.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
@@ -4430,13 +4431,13 @@ void VoxelShape::sCollideTireVsVoxel(const Shape *inShape1, const Shape *inShape
 	CollideShapeCollector &out_collector = strength_collector;
 
 	Vec3 tire_center = inCenterOfMassTransform1.GetTranslation();
-	CollideShapeSettings contact_settings = inCollideShapeSettings;
-	contact_settings.mCollectFacesMode = ECollectFacesMode::NoFaces;
-	// 外圈余量并入分离容差：外圈范围内的体素都返回一个接触。每个体素各自输出接触点与
-	// 格心指向轮心的三维法线，不跨体素合并。
 	const Vec3 inv_cell_size = (inScale2 * voxel->mVoxelSize).Abs().Reciprocal();
-	float tread_extra = max(0.0f, tire->GetOuterRadius() - tire->GetTireRadius()) * abs(inScale1.GetX());
-	contact_settings.mMaxSeparationDistance = max(contact_settings.mMaxSeparationDistance, tread_extra);
+	const float radius = tire->GetTireRadius() * abs(inScale1.GetX());
+	const float max_gap = max(inCollideShapeSettings.mMaxSeparationDistance, (tire->GetOuterRadius() - tire->GetTireRadius()) * abs(inScale1.GetX()));
+	const bool cylinder = inner->GetSubType() == EShapeSubType::Cylinder;
+	const float half_width = cylinder ? static_cast<const CylinderShape *>(inner)->GetHalfHeight() * abs(inScale1.GetY()) : 0.0f;
+	const Vec3 axle = inCenterOfMassTransform1.GetAxisY();
+	const float reach_sq = Square(sqrt(Square(radius) + Square(half_width)) + max_gap);
 	AABox tire_world_bounds = inShape1->GetWorldSpaceBounds(inCenterOfMassTransform1, inScale1);
 	tire_world_bounds.ExpandBy(Vec3::sReplicate(inCollideShapeSettings.mMaxSeparationDistance));
 	Mat44 voxel_com2 = voxel->sToGrid(inCenterOfMassTransform2, inScale2);
@@ -4446,45 +4447,34 @@ void VoxelShape::sCollideTireVsVoxel(const Shape *inShape1, const Shape *inShape
 	const BoxShape *unit_box = sGetUnitBox();
 
 	voxel->sVisitSolidVoxelsInBox(local_box, inScale2, voxel_com2,
-		[&](int inX, int inY, int inZ, const Mat44 &inCellTransform, Vec3 inCellScale)
+		[&](int inX, int inY, int inZ, const Mat44 &inCellTransform, Vec3)
 		{
 			if (out_collector.ShouldEarlyOut()) return;
-			SubShapeIDCreator cell_id = voxel->EncodeSubShapeID(inSubShapeIDCreator2, uint(inX), uint(inY), uint(inZ));
-			struct DepthCollector final : CollideShapeCollector
-			{
-				float mDepth = -FLT_MAX;
-				Vec3 mOn2, mAxis;
-				virtual void AddHit(const CollideShapeResult &inResult) override
-				{
-					if (inResult.mPenetrationDepth > mDepth)
-					{
-						mDepth = inResult.mPenetrationDepth;
-						mOn2 = inResult.mContactPointOn2;
-						mAxis = -inResult.mPenetrationAxis;
-					}
-				}
-			} depth_collector;
-			CollisionDispatch::sCollideShapeVsShape(inner, unit_box, inScale1, inCellScale, inCenterOfMassTransform1, inCellTransform, inSubShapeIDCreator1, cell_id, contact_settings, depth_collector, inShapeFilter);
+			const Vec3 cell_center = inCellTransform.GetTranslation();
+			const Vec3 to_tire = tire_center - cell_center;
+			const float distance_sq = to_tire.LengthSq();
+			// At coincident centers choose a deterministic axis rather than divide by zero.
+			const Vec3 ray = distance_sq > 0.0f ? to_tire : axle;
+			const Vec3 delta = inCellTransform.Multiply3x3Transposed(ray).Abs() * inv_cell_size;
+			const float cell_t = 0.5f / delta.ReduceMax();
+			if (cell_t < 1.0f && distance_sq * Square(1.0f - cell_t) > reach_sq) return;
 
-			if (depth_collector.mDepth < -contact_settings.mMaxSeparationDistance) return;
-			Vec3 cell_center = inCellTransform.GetTranslation();
-			Vec3 to_tire = tire_center - cell_center;
-			const float depth = depth_collector.mDepth;
-			Vec3 normal, point;
-			if (to_tire.LengthSq() > 0.0f)
+			const float distance = sqrt(distance_sq);
+			const Vec3 normal = distance > 0.0f ? ray / distance : axle;
+			float extent = radius;
+			if (cylinder)
 			{
-				// Intersect the center line with the voxel box, keeping all three components.
-				Vec3 delta = inCellTransform.Multiply3x3Transposed(to_tire).Abs() * inv_cell_size;
-				point = cell_center + to_tire * (0.5f / delta.ReduceMax());
-				normal = to_tire.Normalized();
+				// First intersection with the barrel or end cap. Keep the full 3D normal.
+				const float axial = abs(normal.Dot(axle));
+				const float radial_sq = max(0.0f, 1.0f - Square(axial));
+				extent = Square(radius * axial) > Square(half_width) * radial_sq
+					? half_width / axial : radius / sqrt(radial_sq);
 			}
-			else
-			{
-				// Coincident centers have no radial direction.
-				normal = depth_collector.mAxis.Normalized();
-				point = depth_collector.mOn2;
-			}
-			out_collector.AddHit(CollideShapeResult(point - normal * depth, point, -normal, depth,
+			const float depth = extent + (distance > 0.0f ? distance * cell_t : cell_t) - distance;
+			if (depth < -max_gap) return;
+			const SubShapeIDCreator cell_id = voxel->EncodeSubShapeID(inSubShapeIDCreator2, uint(inX), uint(inY), uint(inZ));
+			if (!inShapeFilter.ShouldCollide(inner, inSubShapeIDCreator1.GetID(), unit_box, cell_id.GetID())) return;
+			out_collector.AddHit(CollideShapeResult(tire_center - normal * extent, cell_center + ray * cell_t, -normal, depth,
 				inSubShapeIDCreator1.GetID(), cell_id.GetID(), inShapeFilter.mBodyID2));
 		});
 
