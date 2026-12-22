@@ -17,12 +17,14 @@
 JPH_NAMESPACE_BEGIN
 WheelSettingsPW::WheelSettingsPW()
 {
-    // Same default as WheelWV: linear ramp from (0,0) to the 0.06 peak, then falloff.
+    // Physical wheels reuse the serialized curve slot: compression fraction -> slip speed at the limit (m/s).
     mLongitudinalFriction.Clear();
-    mLongitudinalFriction.Reserve(3);
-    mLongitudinalFriction.AddPoint(0.0f, 0.0f);
-    mLongitudinalFriction.AddPoint(0.06f, 1.2f);
-    mLongitudinalFriction.AddPoint(0.2f, 1.0f);
+    mLongitudinalFriction.AddPoint(0.0f, 0.30f);
+    mLongitudinalFriction.AddPoint(1.0f, 0.05f);
+    // Physical wheels use the otherwise unused lateral curve for drive slip -> motor torque fraction.
+    mLateralFriction.Clear();
+    mLateralFriction.AddPoint(0.10f, 1.0f);
+    mLateralFriction.AddPoint(0.50f, 0.0f);
 }
 JPH_IMPLEMENT_SERIALIZABLE_VIRTUAL(WheelSettingsPW)
 {
@@ -68,7 +70,9 @@ RefConst<Shape> WheelPW::MakeShape(const WheelSettingsPW &s)
     }
     else return nullptr;
     // 包成 TireShape：专属子类型 UserConvex1，携带内外圈半径，走「轮胎 vs 体素」专用法线合并。
-    return new TireShape(inner, r, s.mNormalOuterRadiusExtra);
+    auto *tire = new TireShape(inner, r, s.mNormalOuterRadiusExtra);
+    tire->mPatch.mCompliance = s.mLongitudinalFriction;
+    return tire;
 }
 bool WheelPW::CreateBodies(BodyInterface &bi, VehicleConstraint &v)
 {
@@ -141,6 +145,7 @@ void WheelPW::Detach()
 {
     if (mDetached || !mBody) return;
     mDetached = true;
+    static_cast<const TireShape *>(mBody->GetShape())->mPatch.mLoad = -1.0f;
     // 恢复真实惯量：脱离后轮胎作为独立刚体自由滚动、撞击、摩擦。
     mBody->GetMotionProperties()->SetInverseInertia(mRestoreInverseInertia, Quat::sIdentity());
     // 清空约束部件：本帧及以后不再对车身施加任何悬挂/保持/摩擦冲量。
@@ -292,16 +297,13 @@ void WheelPW::ApplyMotor(float inTargetOmega, float inTorqueLimit)
     mMotorTargetOmega = inTargetOmega;
     mMotorTorqueLimit = max(0.0f, inTorqueLimit);
 }
-void WheelPW::UpdateFriction()
+void WheelPW::PrepareTread(Vec3Arg gravity, Vec3Arg down, float dt)
 {
-    if (mDetached || !mBody) return;
-    const WheelSettingsPW &s = static_cast<const WheelSettingsPW &>(*GetSettings());
-    // Slip is |wheel surface speed - ground speed| / ground speed, computed by WheelWV::Update
-    // from the real rigid body spin. The curve returns a friction scale; multiply by base friction.
-    // Jolt CombineFriction takes sqrt(tire * ground), so this directly scales available grip.
-    float slip = abs(mLongitudinalSlip);
-    float friction = s.mFriction * s.mLongitudinalFriction.GetValue(slip);
-    mBody->SetFriction(friction);
+    auto &patch = static_cast<const TireShape *>(mBody->GetShape())->mPatch;
+    // The step listener runs before parallel collision detection. No cast hit is required.
+    Vec3 weight = gravity * (dt / mBody->GetMotionProperties()->GetInverseMass());
+    patch.mLoad = (weight + down * (Wheel::GetSuspensionLambda() + mExtra[2].GetTotalLambda())).Length();
+    patch.mWeightSum = patch.mPeak = 0.0f;
 }
 bool WheelPW::SolveLongitudinalConstraintPart(const VehicleConstraint &, float lo, float hi)
 {

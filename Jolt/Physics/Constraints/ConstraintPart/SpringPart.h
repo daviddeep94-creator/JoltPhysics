@@ -65,6 +65,8 @@ private:
 	}
 
 public:
+	inline void SetSoftness(float gamma) { mSoftness = gamma; }
+
 	/// Turn off the spring and set a bias only
 	///
 	/// @param inBias Bias term (b) for the constraint impulse: lambda = J v + b

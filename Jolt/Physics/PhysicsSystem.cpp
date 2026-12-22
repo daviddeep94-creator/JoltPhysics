@@ -1108,7 +1108,9 @@ void PhysicsSystem::ProcessBodyPair(ContactAllocator &ioContactAllocator, const 
 		Mat44 transform2 = body2->GetCenterOfMassTransform().PostTranslated(-offset).ToMat44();
 
 		if (mPhysicsSettings.mUseManifoldReduction				// Check global flag
-			&& body1->GetUseManifoldReductionWithBody(*body2))	// Check body flag
+			&& body1->GetUseManifoldReductionWithBody(*body2)
+			&& body1->GetShape()->GetSubType() != EShapeSubType::UserConvex1
+			&& body2->GetShape()->GetSubType() != EShapeSubType::UserConvex1)
 		{
 			// Version WITH contact manifold reduction
 
@@ -1518,6 +1520,9 @@ void PhysicsSystem::JobSolveVelocityConstraints(PhysicsUpdateContext *ioContext,
 				// Sort contacts to give a deterministic simulation
 				mContactManager.SortContacts(contacts_begin, contacts_end);
 			}
+
+			if (has_contacts && mContactManager.HasTreadContacts())
+				mContactManager.PrepareTreadContacts(contacts_begin, contacts_end, warm_start_impulse_ratio);
 
 			// Split up large islands
 		#ifdef JPH_TRACK_SIMULATION_STATS

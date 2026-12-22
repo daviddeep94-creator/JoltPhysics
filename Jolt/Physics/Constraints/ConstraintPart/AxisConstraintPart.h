@@ -645,6 +645,13 @@ public:
 		return false;
 	}
 
+	// Add velocity compliance after the contact patch has been normalized.
+	inline void SetVelocitySoftness(float gamma)
+	{
+		mEffectiveMass /= 1.0f + gamma * mEffectiveMass;
+		mSpringPart.SetSoftness(gamma);
+	}
+
 	/// Override total lagrange multiplier, can be used to set the initial value for warm starting
 	inline void					SetTotalLambda(float inLambda)
 	{

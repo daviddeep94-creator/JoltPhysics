@@ -4433,9 +4433,10 @@ void VoxelShape::sCollideTireVsVoxel(const Shape *inShape1, const Shape *inShape
 	CollideShapeSettings contact_settings = inCollideShapeSettings;
 	contact_settings.mCollectFacesMode = ECollectFacesMode::NoFaces;
 	// 外圈余量并入分离容差：外圈范围内的体素都返回一个接触。每个体素各自输出接触点与
-	// 暴露面法线，不在本函数里合并法线，全部交给求解器逐点求解（含法向与摩擦）。
-	float tread_extra = max(0.0f, tire->GetOuterRadius() - tire->GetTireRadius());
-	contact_settings.mMaxSeparationDistance += tread_extra * abs(inScale1.GetX());
+	// 格心指向轮心的三维法线，不跨体素合并。
+	const Vec3 inv_cell_size = (inScale2 * voxel->mVoxelSize).Abs().Reciprocal();
+	float tread_extra = max(0.0f, tire->GetOuterRadius() - tire->GetTireRadius()) * abs(inScale1.GetX());
+	contact_settings.mMaxSeparationDistance = max(contact_settings.mMaxSeparationDistance, tread_extra);
 	AABox tire_world_bounds = inShape1->GetWorldSpaceBounds(inCenterOfMassTransform1, inScale1);
 	tire_world_bounds.ExpandBy(Vec3::sReplicate(inCollideShapeSettings.mMaxSeparationDistance));
 	Mat44 voxel_com2 = voxel->sToGrid(inCenterOfMassTransform2, inScale2);
@@ -4452,49 +4453,37 @@ void VoxelShape::sCollideTireVsVoxel(const Shape *inShape1, const Shape *inShape
 			struct DepthCollector final : CollideShapeCollector
 			{
 				float mDepth = -FLT_MAX;
-				Vec3 mOn2;
+				Vec3 mOn2, mAxis;
 				virtual void AddHit(const CollideShapeResult &inResult) override
 				{
 					if (inResult.mPenetrationDepth > mDepth)
 					{
 						mDepth = inResult.mPenetrationDepth;
 						mOn2 = inResult.mContactPointOn2;
+						mAxis = -inResult.mPenetrationAxis;
 					}
 				}
 			} depth_collector;
 			CollisionDispatch::sCollideShapeVsShape(inner, unit_box, inScale1, inCellScale, inCenterOfMassTransform1, inCellTransform, inSubShapeIDCreator1, cell_id, contact_settings, depth_collector, inShapeFilter);
 
 			if (depth_collector.mDepth < -contact_settings.mMaxSeparationDistance) return;
-			Vec3 to_tire = inCenterOfMassTransform2.Multiply3x3Transposed(tire_center - inCellTransform.GetTranslation());
-
-			// 该体素朝轮胎一侧的真实暴露面法线：逐点直接交给求解器，不跨体素合并。
-			// 体素是轴对齐立方体：平顶格只露 +Y，台阶/墙格露侧面。
-			Vec3 local_normal = Vec3::sZero();
-			if (!voxel->IsSolid(inX + 1, inY, inZ) && to_tire.GetX() > 0.0f) local_normal += Vec3::sAxisX();
-			if (!voxel->IsSolid(inX - 1, inY, inZ) && to_tire.GetX() < 0.0f) local_normal -= Vec3::sAxisX();
-			if (!voxel->IsSolid(inX, inY + 1, inZ) && to_tire.GetY() > 0.0f) local_normal += Vec3::sAxisY();
-			if (!voxel->IsSolid(inX, inY - 1, inZ) && to_tire.GetY() < 0.0f) local_normal -= Vec3::sAxisY();
-			if (!voxel->IsSolid(inX, inY, inZ + 1) && to_tire.GetZ() > 0.0f) local_normal += Vec3::sAxisZ();
-			if (!voxel->IsSolid(inX, inY, inZ - 1) && to_tire.GetZ() < 0.0f) local_normal -= Vec3::sAxisZ();
-			if (local_normal.IsNearZero()) return;
-			Vec3 normal = inCenterOfMassTransform2.Multiply3x3(local_normal).Normalized();
-
-			// 内圈真实穿透 → 正 depth（硬支撑，Jolt 非穿透约束）。
-			// 外圈未穿透内圈 → 负 depth = -c，c 是外圈压缩量（0..tread_extra）：
-			// CCM 的 tread 分支读 -compression 得 c 作为法向载荷，且禁用推离行。
-			float depth;
-			if (depth_collector.mDepth > 0.0f)
-				depth = depth_collector.mDepth;
+			Vec3 cell_center = inCellTransform.GetTranslation();
+			Vec3 to_tire = tire_center - cell_center;
+			const float depth = depth_collector.mDepth;
+			Vec3 normal, point;
+			if (to_tire.LengthSq() > 0.0f)
+			{
+				// Intersect the center line with the voxel box, keeping all three components.
+				Vec3 delta = inCellTransform.Multiply3x3Transposed(to_tire).Abs() * inv_cell_size;
+				point = cell_center + to_tire * (0.5f / delta.ReduceMax());
+				normal = to_tire.Normalized();
+			}
 			else
 			{
-				float c = tread_extra + depth_collector.mDepth; // 内圈分离量 → 外圈压缩量
-				if (c <= 0.0f) return; // 连外圈都没碰到
-				// 外圈点保持极小负 depth：speculative 稳定，真实压缩量由 CCM 几何重算。
-				depth = -min(0.0001f, tread_extra * 0.25f);
+				// Coincident centers have no radial direction.
+				normal = depth_collector.mAxis.Normalized();
+				point = depth_collector.mOn2;
 			}
-
-			// 接触点用该体素真实最近点；mPenetrationAxis = -normal，contact normal = normal。
-			Vec3 point = depth_collector.mOn2;
 			out_collector.AddHit(CollideShapeResult(point - normal * depth, point, -normal, depth,
 				inSubShapeIDCreator1.GetID(), cell_id.GetID(), inShapeFilter.mBodyID2));
 		});

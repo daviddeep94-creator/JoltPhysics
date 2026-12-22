@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <Jolt/Core/LinearCurve.h>
 #include <Jolt/Physics/Collision/Shape/ConvexShape.h>
 
 JPH_NAMESPACE_BEGIN
@@ -25,6 +26,14 @@ public:
 	/// 构造：inInner 必须是圆柱或球体（轮胎的几何形状），inRadius 是轮胎半径（米），
 	/// inNormalOuterRadiusExtra 是外圈余量（米）。外圈半径 = 轮胎半径 + 余量。
 							TireShape(const ConvexShape *inInner, float inRadius, float inNormalOuterRadiusExtra);
+
+	// WheelPW creates a unique shape for each wheel. No vehicle pointers survive detachment.
+	struct Patch
+	{
+		float mLoad = 0.0f, mWeightSum = 0.0f, mPeak = 0.0f;
+		LinearCurve mCompliance;
+	};
+	mutable Patch mPatch;
 
 	/// 内部形状（圆柱或球体）
 	const ConvexShape *		GetInnerShape() const										{ return mInner; }

@@ -51,7 +51,7 @@ public:
     void SetAngularVelocity(float inVelocity) override;
     void ApplyTorque(float inTorque, float inDeltaTime) override;
     void ApplyMotor(float inTargetOmega, float inTorqueLimit);
-    void UpdateFriction(); // Sample slip curve, write resulting friction to the tire body.
+    void PrepareTread(Vec3Arg gravity, Vec3Arg down, float dt);
     bool SolveLongitudinalConstraintPart(const VehicleConstraint &, float lo, float hi) override;
     bool SolveLateralConstraintPart(const VehicleConstraint &, float lo, float hi) override;
     void Detach(); // 断轴：恢复真实惯量、清空约束，轮胎变独立刚体

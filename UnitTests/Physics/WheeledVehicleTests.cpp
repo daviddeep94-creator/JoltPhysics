@@ -33,6 +33,7 @@ TEST_SUITE("WheeledVehicleTests")
 		int mPhysical = -1;
 		float mNormalOuterRadiusExtra = 0.0f;
 		float mDriveTorque = 1500.0f; // 物理轮轮毂电机：每轮电机扭矩（引擎+变速箱放大后的轮上扭矩量级）
+		float mFriction = 1.0f;
         bool		mUseCastSphere = true;
 		float		mWheelRadius = 0.3f;
 		float		mWheelWidth = 0.1f;
@@ -99,6 +100,7 @@ TEST_SUITE("WheeledVehicleTests")
 				pw->mGeometry = uint(inSettings.mPhysical);
 				pw->mNormalOuterRadiusExtra = inSettings.mNormalOuterRadiusExtra;
 				pw->mDriveTorque = inSettings.mDriveTorque;
+				pw->mFriction = inSettings.mFriction;
 			}
             w->mRadius = inSettings.mWheelRadius;
 			w->mWidth = inSettings.mWheelWidth;
@@ -280,6 +282,57 @@ TEST_SUITE("WheeledVehicleTests")
         }
     }
 
+    TEST_CASE("PhysicalWheelTractionSteer")
+    {
+        for (float direction : { 1.0f, -1.0f })
+        {
+            for (bool enabled : { false, true })
+            {
+                PhysicsTestContext c;
+                Array<uint64> bits(32 * 64, ~uint64(0));
+                BodyCreationSettings road(new VoxelShape(128, 4, 256, 0.1f, bits.data()), RVec3(0, -0.2f, 0), Quat::sIdentity(), EMotionType::Static, Layers::NON_MOVING);
+                c.CreateBody(road, EActivation::DontActivate);
+                VehicleSettings s;
+                s.mPhysical = 0;
+                s.mWheelRadius = 0.4f;
+                s.mWheelWidth = 0.15f;
+                s.mNormalOuterRadiusExtra = 0.1f;
+                s.mDriveTorque = 2000;
+                Ref<VehicleConstraint> v = AddVehicle(c, s);
+                c.Simulate(2.0f);
+                Body *car = v->GetVehicleBody();
+                Vec3 velocity = Vec3::sAxisZ() * (direction * 4.0f);
+                c.GetBodyInterface().SetLinearVelocity(car->GetID(), velocity);
+                for (Wheel *w : v->GetWheels())
+                {
+                    c.GetBodyInterface().SetLinearVelocity(w->mPhysical->mBody->GetID(), velocity);
+                    w->mPhysical->SetAngularVelocity(direction * 10.0f);
+                    if (!enabled)
+                    {
+                        auto &curve = const_cast<WheelSettingsWV *>(w->mPhysical->GetSettings())->mLateralFriction;
+                        curve.Clear();
+                        curve.AddPoint(0, 1);
+                    }
+                }
+                auto *controller = static_cast<WheeledVehicleController *>(v->GetController());
+                controller->SetDriverInput(direction, 1, 0, 0);
+                c.Simulate(1.0f);
+                Vec3 forward = car->GetRotation() * Vec3::sAxisZ();
+                float yaw = RadiansToDegrees(atan2f(forward.GetX(), forward.GetZ()));
+                float surface = v->GetWheel(0)->GetAngularVelocity() * s.mWheelRadius;
+                MESSAGE("drive=" << direction << " TCS=" << enabled << " yaw=" << yaw << " surface=" << surface << " speed=" << car->GetLinearVelocity().Dot(forward));
+                if (enabled)
+                {
+                    CHECK(abs(yaw) > 5.0f);
+                    CHECK(abs(surface) < 20.0f);
+                }
+                c.GetSystem()->RemoveStepListener(v);
+                c.GetSystem()->RemoveConstraint(v);
+                WheelPW::DestroyBodies(c.GetBodyInterface(), *v);
+            }
+        }
+    }
+
     TEST_CASE("PhysicalWheelSteerStop")
     {
         PhysicsTestContext c;
@@ -383,7 +436,7 @@ TEST_SUITE("WheeledVehicleTests")
             {
                 Body *body = wheel->mPhysical->mBody;
                 CHECK_FALSE(body->IsActive());
-                CHECK(body->GetFriction() == 0.0f); // 静止时滑移率 0，曲线起点 0 ⇒ 刚体摩擦 0（预期）
+                CHECK(body->GetFriction() == settings.mFriction); // Compliance never changes the material coefficient.
                 CHECK(wheel->GetContactBodyID() == floor);
                 CHECK(wheel->GetSuspensionLength() >= settings.mSuspensionMinLength - 0.01f);
                 CHECK(wheel->GetSuspensionLength() < settings.mSuspensionMaxLength);
@@ -413,6 +466,11 @@ TEST_SUITE("WheeledVehicleTests")
                 CHECK(replay.GetData() == frame.GetData());
             }
             float speed = car->GetLinearVelocity().GetZ();
+            controller->SetDriverInput(0, 0, 0, 0);
+            c.Simulate(0.5f);
+            CHECK(car->GetLinearVelocity().GetZ() > 0.90f * speed);
+            for (Wheel *wheel : v->GetWheels()) CHECK_FALSE(wheel->mPhysical->mMotor.IsActive());
+            speed = car->GetLinearVelocity().GetZ();
             controller->SetDriverInput(0, 0, 1, 0);
             c.Simulate(2.0f);
             CHECK(abs(car->GetLinearVelocity().GetZ()) < speed);
@@ -667,6 +725,51 @@ TEST_SUITE("WheeledVehicleTests")
 			c.Simulate(2.0f);
 			// 翻转 180° 后车头朝 -Z；驱动应沿车头方向（-Z）前进
 			CHECK(z0 - car->GetPosition().GetZ() > 1.0f);
+			c.GetSystem()->RemoveStepListener(v);
+			c.GetSystem()->RemoveConstraint(v);
+			WheelPW::DestroyBodies(c.GetBodyInterface(), *v);
+		}
+	}
+
+	TEST_CASE("TreadDriveProbe")
+	{
+		struct Combo { float mFriction; float mExtra; };
+		for (Combo combo : { Combo { 1.0f, 0.1f }, Combo { 0.1f, 0.1f }, Combo { 0.1f, 0.0f }, Combo { 1.0f, 0.0f }, Combo { 0.3f, 0.1f } })
+		{
+			float fr = combo.mFriction, extra = combo.mExtra;
+			Array<uint64> bits;
+			bits.resize(16 * 40, ~uint64(0));
+			PhysicsTestContext c;
+			BodyCreationSettings road(new VoxelShape(64, 4, 160, 0.1f, bits.data()), RVec3(0, -0.2f, 4), Quat::sIdentity(), EMotionType::Static, Layers::NON_MOVING);
+			c.CreateBody(road, EActivation::DontActivate);
+			VehicleSettings settings;
+			settings.mPhysical = 0;
+			settings.mFourWheelDrive = true;
+			settings.mWheelWidth = 0.15f;
+			settings.mNormalOuterRadiusExtra = extra;
+			settings.mFriction = fr;
+			settings.mDriveTorque = 500.0f;
+			Ref<VehicleConstraint> v = AddVehicle(c, settings);
+			c.Simulate(2.0f);
+			auto *controller = static_cast<WheeledVehicleController *>(v->GetController());
+			controller->SetDriverInput(1, 0, 0, 0);
+			c.GetBodyInterface().ActivateBody(v->GetVehicleBody()->GetID());
+			printf("PROBE friction=%.2f extra=%.2f\n", fr, extra);
+			for (int s = 0; s < 150; ++s)
+			{
+				c.SimulateSingleStep();
+				const Body *car = v->GetVehicleBody();
+				const Wheel *w = v->GetWheel(0);
+				const Body *wb = w->mPhysical->mBody;
+				Quat q = car->GetRotation();
+				Vec3 fwd = q * Vec3::sAxisZ();
+				float pitch = atan2f(fwd.GetY(), fwd.GetZ()) * 180.0f / JPH_PI;
+				printf("PROBE %d carz=%.4f cary=%.4f carvy=%.4f pitch=%.3f cavx=%.3f wy=%.4f wvy=%.4f omega=%.3f susp=%.4f contact=%d fric=%.3f slam=%.3f\n",
+					s, car->GetPosition().GetZ(), car->GetPosition().GetY(), car->GetLinearVelocity().GetY(),
+					pitch, car->GetAngularVelocity().GetX(),
+					wb->GetPosition().GetY(), wb->GetLinearVelocity().GetY(), w->GetAngularVelocity(),
+					w->GetSuspensionLength(), w->GetContactBodyID().IsInvalid() ? 0 : 1, wb->GetFriction(), w->GetSuspensionLambda());
+			}
 			c.GetSystem()->RemoveStepListener(v);
 			c.GetSystem()->RemoveConstraint(v);
 			WheelPW::DestroyBodies(c.GetBodyInterface(), *v);

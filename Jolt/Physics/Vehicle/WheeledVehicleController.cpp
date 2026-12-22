@@ -106,6 +106,7 @@ void WheelWV::Update(uint inWheelIndex, float inDeltaTime, const VehicleConstrai
 	// Update rotation of wheel
 	mAngle = fmod(mAngle + mAngularVelocity * inDeltaTime, 2.0f * JPH_PI);
 
+	if (mPhysical != nullptr) return; // Physical wheels use contact rows, not virtual slip curves.
 	if (mContactBody != nullptr)
 	{
 		// Calculate relative velocity between wheel contact point and floor
@@ -289,13 +290,37 @@ void WheeledVehicleController::PostCollide(float inDeltaTime, PhysicsSystem &inP
 			WheelWV *w = static_cast<WheelWV *>(wheels[wheel_index]);
 			if (!w->mPhysical || w->mPhysical->mDetached) continue;
 
-			// 滑移率曲线：按本步真实滑移率查曲线得到摩擦系数，写到轮胎刚体。
-			// 接触约束在本步求解前已按刚体摩擦建好，故新系数下一步生效（一帧延迟，不影响稳定性）。
-			w->mPhysical->UpdateFriction();
-
-			// 电机：forward ∈ [-1,1] 决定目标相对角速度方向与大小，mDriveTorque 是扭矩上限。
+			// Zero throttle releases the drive row; only the brake inputs can hold a stopped wheel.
 			float target_omega = -mForwardInput * (mEngine.mMaxRPM / VehicleEngine::cAngularVelocityToRPM);
-			w->mPhysical->ApplyMotor(target_omega, w->mPhysical->mDriveTorque);
+			float torque = mForwardInput != 0.0f ? w->mPhysical->mDriveTorque : 0.0f;
+			if (torque > 0.0f)
+			{
+				// The tread can still grip beyond the suspension probe's range. Keep TCS active across gaps.
+				const auto *settings = w->GetSettings();
+				Vec3 velocity = w->mPhysical->mBody->GetLinearVelocity();
+				// Positive wheel speed rolls opposite the tread motion, even when inverted.
+				Vec3 normal = mConstraint.GetWorldUp();
+				if (w->HasContact())
+				{
+					normal = w->GetContactNormal();
+					velocity -= w->GetContactPointVelocity();
+				}
+				Vec3 rolling = normal.Cross(w->mPhysical->mWorldRight).NormalizedOr(Vec3::sZero());
+				float speed = velocity.Dot(rolling);
+				float surface = w->mPhysical->GetAngularVelocity() * settings->mRadius;
+				float direction = Sign(mForwardInput);
+				float reference = max(10.0f, abs(speed));
+				float slip = max(0.0f, direction * (surface - speed)) / reference;
+				const LinearCurve &traction = settings->mLateralFriction;
+				torque *= Clamp(traction.GetValue(slip), 0.0f, 1.0f);
+				// Do not let a high-torque motor cross the zero-torque endpoint in one step.
+				if (torque > 0.0f && traction.mPoints.back().mY <= 0.0f)
+				{
+					float limit = max(0.0f, direction * speed) + reference * traction.GetMaxX();
+					target_omega = -direction * min(abs(target_omega), limit / settings->mRadius);
+				}
+			}
+			w->mPhysical->ApplyMotor(target_omega, torque);
 
 			// 刹车/手刹：真实制动预算在 WheelPW::Velocity 中只作用于轮胎自转。
 			float brake_torque = mBrakeInput * w->GetSettings()->mMaxBrakeTorque + mHandBrakeInput * w->GetSettings()->mMaxHandBrakeTorque;

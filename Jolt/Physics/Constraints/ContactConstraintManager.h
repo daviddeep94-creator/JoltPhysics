@@ -427,16 +427,14 @@ private:
 		void					CalculateNonPenetrationConstraintProperties(const Body &inBody1, float inInvMass1, float inInvInertiaScale1, const Body &inBody2, float inInvMass2, float inInvInertiaScale2, RVec3Arg inWorldSpacePosition1, RVec3Arg inWorldSpacePosition2, Vec3Arg inWorldSpaceNormal);
 
 		template <EMotionType Type1, EMotionType Type2>
-		JPH_INLINE void			TemplatedCalculateFrictionAndNonPenetrationConstraintProperties(float inDeltaTime, float inGravityDeltaTimeDotNormal, const Body &inBody1, const Body &inBody2, float inInvM1, float inInvM2, Mat44Arg inInvI1, Mat44Arg inInvI2, RVec3Arg inWorldSpacePosition1, RVec3Arg inWorldSpacePosition2, Vec3Arg inWorldSpaceNormal, Vec3Arg inWorldSpaceTangent1, Vec3Arg inWorldSpaceTangent2, const ContactSettings &inSettings, float inMinVelocityForRestitution, float inTreadCompression = 0.0f);
+		JPH_INLINE void			TemplatedCalculateFrictionAndNonPenetrationConstraintProperties(float inDeltaTime, float inGravityDeltaTimeDotNormal, const Body &inBody1, const Body &inBody2, float inInvM1, float inInvM2, Mat44Arg inInvI1, Mat44Arg inInvI2, RVec3Arg inWorldSpacePosition1, RVec3Arg inWorldSpacePosition2, Vec3Arg inWorldSpaceNormal, Vec3Arg inWorldSpaceTangent1, Vec3Arg inWorldSpaceTangent2, const ContactSettings &inSettings, float inMinVelocityForRestitution, float inTreadDepth, float inSpeculativeDistance);
 
 		/// The constraint parts
 		AxisConstraintPart		mNonPenetrationConstraint;
 		AxisConstraintPart		mFrictionConstraint1;
 		AxisConstraintPart		mFrictionConstraint2;
 
-		/// Tire-vs-voxel outer tread: geometric compression (> 0 marks an outer point) and its
-		/// share of the suspension normal impulse (N*s). The normal row is disabled for outer
-		/// points so the tread never pushes the tire up; only friction uses mTreadLoad.
+		/// Normalized tread compression (including the supported core) and allocated impulse.
 		float					mTreadCompression = 0.0f;
 		float					mTreadLoad = 0.0f;
 
@@ -489,14 +487,12 @@ public:
 	/// The maximum value that can be passed to Init for inMaxBodyPairs. Note you should really use a lower value, using this value will cost a lot of memory!
 	static constexpr uint		cMaxBodyPairsLimit = ~uint(0) / sizeof(BodyPairMap::KeyValue);
 
-private:
-	/// Tire vs voxel: geometric compression of the outer tread at an inner-free contact point.
-	/// Returns >0 for an outer tread point, 0 for inner points / non-tread pairs.
-	static float					sTreadCompression(const Body &inBody1, const Body &inBody2, Vec3Arg inP1, Vec3Arg inP2, Vec3Arg inNormal);
+public:
+	bool HasTreadContacts() const { return mHasTread.load(memory_order_relaxed); }
+	void PrepareTreadContacts(const uint32 *begin, const uint32 *end, float warmRatio);
 
-	/// Distribute the tire's suspension normal load across all outer tread points of one
-	/// constraint by compression depth and surface normal orientation. Writes mTreadLoad.
-	static void					sDistributeTreadLoad(ContactConstraint &ioConstraint, const Body &inBody1, const Body &inBody2, Vec3Arg inNormal, float inDeltaTime);
+private:
+	atomic<bool> mHasTread { false };
 
 	/// Internal helper function to calculate the friction and non-penetration constraint properties. Templated to the motion type to reduce the amount of branches and calculations.
 	template <EMotionType Type1, EMotionType Type2>
