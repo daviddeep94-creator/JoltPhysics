@@ -34,6 +34,8 @@ JPH_IMPLEMENT_SERIALIZABLE_VIRTUAL(WheelSettingsPW)
     JPH_ADD_ATTRIBUTE(WheelSettingsPW, mGeometry)
     JPH_ADD_ATTRIBUTE(WheelSettingsPW, mBreakImpulse)
     JPH_ADD_ATTRIBUTE(WheelSettingsPW, mNormalOuterRadiusExtra)
+    JPH_ADD_ATTRIBUTE(WheelSettingsPW, mTreadStiffness)
+    JPH_ADD_ATTRIBUTE(WheelSettingsPW, mTreadDamping)
     JPH_ADD_ATTRIBUTE(WheelSettingsPW, mFriction)
     JPH_ADD_ATTRIBUTE(WheelSettingsPW, mSuspensionRestLength)
     JPH_ADD_ATTRIBUTE(WheelSettingsPW, mDriveTorque)
@@ -42,11 +44,13 @@ void WheelSettingsPW::SaveBinaryState(StreamOut &s) const
 {
     WheelSettingsWV::SaveBinaryState(s);
     s.Write(mMass); s.Write(mVoxelSize); s.Write(mGeometry); s.Write(mBreakImpulse); s.Write(mNormalOuterRadiusExtra); s.Write(mFriction); s.Write(mSuspensionRestLength); s.Write(mDriveTorque);
+    s.Write(mTreadStiffness); s.Write(mTreadDamping);
 }
 void WheelSettingsPW::RestoreBinaryState(StreamIn &s)
 {
     WheelSettingsWV::RestoreBinaryState(s);
     s.Read(mMass); s.Read(mVoxelSize); s.Read(mGeometry); s.Read(mBreakImpulse); s.Read(mNormalOuterRadiusExtra); s.Read(mFriction); s.Read(mSuspensionRestLength); s.Read(mDriveTorque);
+    s.Read(mTreadStiffness); s.Read(mTreadDamping);
 }
 Wheel *WheeledVehicleController::ConstructWheel(const WheelSettings &s) const
 {
@@ -69,8 +73,10 @@ RefConst<Shape> WheelPW::MakeShape(const WheelSettingsPW &s)
         inner = sphere;
     }
     else return nullptr;
-    // 包成 TireShape：专属子类型 UserConvex1，携带内外圈半径，走「轮胎 vs 体素」专用法线合并。
+    // 包成 TireShape：专属子类型 UserConvex1，携带内外圈半径，走「轮胎 vs 体素」逐点接触。
     auto *tire = new TireShape(inner, r, s.mNormalOuterRadiusExtra);
+    tire->mPatch.mStiffness = s.mTreadStiffness;
+    tire->mPatch.mDamping = s.mTreadDamping;
     tire->mPatch.mCompliance = s.mLongitudinalFriction;
     return tire;
 }
@@ -91,6 +97,7 @@ bool WheelPW::CreateBodies(BodyInterface &bi, VehicleConstraint &v)
         const auto &s = static_cast<const WheelSettingsPW &>(*w.GetSettings());
         RefConst<Shape> shape = w.MakeShape(s);
         if (!shape) { DestroyBodies(bi, v); return false; }
+        w.mAxis[2] = car.GetRotation() * s.mSuspensionDirection; // First break check precedes Setup's axis update.
         w.mSuspensionLength = s.mSuspensionRestLength;
         RMat44 t = v.GetWheelWorldTransform(w.mIndex, Vec3::sAxisY(), Vec3::sAxisX());
         BodyCreationSettings b(shape, t.GetTranslation(), t.GetQuaternion(), EMotionType::Dynamic, car.GetObjectLayer());
@@ -145,7 +152,7 @@ void WheelPW::Detach()
 {
     if (mDetached || !mBody) return;
     mDetached = true;
-    static_cast<const TireShape *>(mBody->GetShape())->mPatch.mLoad = -1.0f;
+    static_cast<const TireShape *>(mBody->GetShape())->mPatch.mPlanesValid = false;
     // 恢复真实惯量：脱离后轮胎作为独立刚体自由滚动、撞击、摩擦。
     mBody->GetMotionProperties()->SetInverseInertia(mRestoreInverseInertia, Quat::sIdentity());
     // 清空约束部件：本帧及以后不再对车身施加任何悬挂/保持/摩擦冲量。
@@ -296,14 +303,6 @@ void WheelPW::ApplyMotor(float inTargetOmega, float inTorqueLimit)
     if (mDetached || !mBody || !mCar) return;
     mMotorTargetOmega = inTargetOmega;
     mMotorTorqueLimit = max(0.0f, inTorqueLimit);
-}
-void WheelPW::PrepareTread(Vec3Arg gravity, Vec3Arg down, float dt)
-{
-    auto &patch = static_cast<const TireShape *>(mBody->GetShape())->mPatch;
-    // The step listener runs before parallel collision detection. No cast hit is required.
-    Vec3 weight = gravity * (dt / mBody->GetMotionProperties()->GetInverseMass());
-    patch.mLoad = (weight + down * (Wheel::GetSuspensionLambda() + mExtra[2].GetTotalLambda())).Length();
-    patch.mWeightSum = patch.mPeak = 0.0f;
 }
 bool WheelPW::SolveLongitudinalConstraintPart(const VehicleConstraint &, float lo, float hi)
 {

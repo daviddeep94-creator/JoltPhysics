@@ -1521,9 +1521,6 @@ void PhysicsSystem::JobSolveVelocityConstraints(PhysicsUpdateContext *ioContext,
 				mContactManager.SortContacts(contacts_begin, contacts_end);
 			}
 
-			if (has_contacts && mContactManager.HasTreadContacts())
-				mContactManager.PrepareTreadContacts(contacts_begin, contacts_end, warm_start_impulse_ratio);
-
 			// Split up large islands
 		#ifdef JPH_TRACK_SIMULATION_STATS
 			bool is_large_island = true;

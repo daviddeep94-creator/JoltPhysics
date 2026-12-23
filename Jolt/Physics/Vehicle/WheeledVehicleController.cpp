@@ -300,14 +300,16 @@ void WheeledVehicleController::PostCollide(float inDeltaTime, PhysicsSystem &inP
 				Vec3 velocity = w->mPhysical->mBody->GetLinearVelocity();
 				// Positive wheel speed rolls opposite the tread motion, even when inverted.
 				Vec3 normal = mConstraint.GetWorldUp();
+				float rolling_radius = settings->mRadius;
 				if (w->HasContact())
 				{
 					normal = w->GetContactNormal();
 					velocity -= w->GetContactPointVelocity();
+					rolling_radius += w->mPhysical->mTreadGap;
 				}
 				Vec3 rolling = normal.Cross(w->mPhysical->mWorldRight).NormalizedOr(Vec3::sZero());
 				float speed = velocity.Dot(rolling);
-				float surface = w->mPhysical->GetAngularVelocity() * settings->mRadius;
+				float surface = w->mPhysical->GetAngularVelocity() * rolling_radius;
 				float direction = Sign(mForwardInput);
 				float reference = max(10.0f, abs(speed));
 				float slip = max(0.0f, direction * (surface - speed)) / reference;
@@ -317,7 +319,7 @@ void WheeledVehicleController::PostCollide(float inDeltaTime, PhysicsSystem &inP
 				if (torque > 0.0f && traction.mPoints.back().mY <= 0.0f)
 				{
 					float limit = max(0.0f, direction * speed) + reference * traction.GetMaxX();
-					target_omega = -direction * min(abs(target_omega), limit / settings->mRadius);
+					target_omega = -direction * min(abs(target_omega), limit / rolling_radius);
 				}
 			}
 			w->mPhysical->ApplyMotor(target_omega, torque);

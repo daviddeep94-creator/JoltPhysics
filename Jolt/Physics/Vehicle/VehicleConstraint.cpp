@@ -268,7 +268,6 @@ void VehicleConstraint::OnStep(const PhysicsStepListenerContext &inContext)
             mIsActive |= pw->mBody->IsActive();
             w->mSuspensionLength = Vec3(pw->mBody->GetCenterOfMassPosition() - ws_origin).Dot(ws_direction);
             Vec3 gravity = mIsGravityOverridden? mGravityOverride : inContext.mPhysicsSystem->GetGravity();
-            pw->PrepareTread(gravity, ws_direction, inContext.mDeltaTime);
             pw->mWeightImpulse = w->mContactBody? -gravity.Dot(w->mContactNormal) * inContext.mDeltaTime / pw->mBody->GetMotionProperties()->GetInverseMass() : 0;
         }
 

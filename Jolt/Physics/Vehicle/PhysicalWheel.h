@@ -15,7 +15,9 @@ public:
     float mVoxelSize = 0.05f;
     uint mGeometry = 0; // 0 cylinder, 1 sphere
     float mBreakImpulse = FLT_MAX; // 断轴阈值（N·s）：悬挂支撑冲量超此值轮胎脱离，FLT_MAX = 永不脱离
-    float mNormalOuterRadiusExtra = 0.0f; // 外圈余量（米）：外圈半径 = mRadius + 此值，外圈内体素法线加权合并成单接触点
+    float mNormalOuterRadiusExtra = 0.0f; // Elastic travel outside the hard core (m).
+    float mTreadStiffness = 500000.0f; // N/m^3
+    float mTreadDamping = 5000.0f; // N s/m^3
     float mFriction = 1.0f; // 轮胎刚体摩擦系数（橡胶 ~1.0）：轮胎接触地面/体素时由刚体接触产生摩擦
     float mSuspensionRestLength = 0.5f; // 悬挂静止长度（米）：不接触地面/无外力时轮胎停在此处，悬挂偏移 0
     float mDriveTorque = 500.0f; // 每轮轮毂电机扭矩上限（N·m）：Jolt 角度电机约束在轮胎与车体之间施加，绕过引擎/差速方程
@@ -36,6 +38,7 @@ public:
     uint mIndex = 0;
     float mBrakeBudget = 0, mBrakeImpulse = 0; // 单步制动角冲量上限、已用量
     float mWeightImpulse = 0;
+    float mTreadGap = 0.0f; // Loaded radius above the core, from the closest tread hit.
     float mMotorTargetOmega = 0.0f; // 相对车身的目标自转角速度（rad/s），+ 为前进
     float mMotorTorqueLimit = 0.0f; // 电机扭矩上限（N·m），0 = 关闭
     AngleConstraintPart mMotor; // 轮毂电机：与 Hinge/SixDOF 电机同源的角度约束
@@ -51,7 +54,6 @@ public:
     void SetAngularVelocity(float inVelocity) override;
     void ApplyTorque(float inTorque, float inDeltaTime) override;
     void ApplyMotor(float inTargetOmega, float inTorqueLimit);
-    void PrepareTread(Vec3Arg gravity, Vec3Arg down, float dt);
     bool SolveLongitudinalConstraintPart(const VehicleConstraint &, float lo, float hi) override;
     bool SolveLateralConstraintPart(const VehicleConstraint &, float lo, float hi) override;
     void Detach(); // 断轴：恢复真实惯量、清空约束，轮胎变独立刚体

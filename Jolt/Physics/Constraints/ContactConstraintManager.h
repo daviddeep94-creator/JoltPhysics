@@ -427,16 +427,17 @@ private:
 		void					CalculateNonPenetrationConstraintProperties(const Body &inBody1, float inInvMass1, float inInvInertiaScale1, const Body &inBody2, float inInvMass2, float inInvInertiaScale2, RVec3Arg inWorldSpacePosition1, RVec3Arg inWorldSpacePosition2, Vec3Arg inWorldSpaceNormal);
 
 		template <EMotionType Type1, EMotionType Type2>
-		JPH_INLINE void			TemplatedCalculateFrictionAndNonPenetrationConstraintProperties(float inDeltaTime, float inGravityDeltaTimeDotNormal, const Body &inBody1, const Body &inBody2, float inInvM1, float inInvM2, Mat44Arg inInvI1, Mat44Arg inInvI2, RVec3Arg inWorldSpacePosition1, RVec3Arg inWorldSpacePosition2, Vec3Arg inWorldSpaceNormal, Vec3Arg inWorldSpaceTangent1, Vec3Arg inWorldSpaceTangent2, const ContactSettings &inSettings, float inMinVelocityForRestitution, float inTreadDepth, Float3 &outSupportNormal, Vec3Arg inGravityDeltaTime);
+		JPH_INLINE void			TemplatedCalculateFrictionAndNonPenetrationConstraintProperties(float inDeltaTime, float inGravityDeltaTimeDotNormal, const Body &inBody1, const Body &inBody2, float inInvM1, float inInvM2, Mat44Arg inInvI1, Mat44Arg inInvI2, RVec3Arg inWorldSpacePosition1, RVec3Arg inWorldSpacePosition2, Vec3Arg inWorldSpaceNormal, Vec3Arg inWorldSpaceTangent1, Vec3Arg inWorldSpaceTangent2, const ContactSettings &inSettings, float inMinVelocityForRestitution, float inTreadArea, Float3 &outSupportNormal, Vec3Arg inGravityDeltaTime);
 
 		/// The constraint parts
 		AxisConstraintPart		mNonPenetrationConstraint;
 		AxisConstraintPart		mFrictionConstraint1;
 		AxisConstraintPart		mFrictionConstraint2;
 
-		/// Normalized tread compression (including the supported core) and allocated impulse.
+		/// Compression and slip speed at the local friction limit.
 		float					mTreadCompression = 0.0f;
-		float					mTreadLoad = 0.0f;
+		float					mTreadSlip = 0.0f;
+		float                   mStopBlend, mStopOffset; // Only read at full compression.
 
 		/// Contact cache
 		CachedContactPoint *	mContactPoint;
@@ -472,7 +473,7 @@ private:
 		uint64					mSortKey;
 		Float3					mWorldSpaceNormal;
 		Float3                  mSupportNormal; // Velocity solver only; keep the radial normal for geometry and friction.
-		float                   mTread = 0.0f;
+		float                   mTread = 0.0f; // Voxel face area, negative for single-ring tires.
 		float					mCombinedFriction;
 		float					mInvMass1;
 		float					mInvInertiaScale1;
@@ -488,17 +489,12 @@ public:
 	/// The maximum value that can be passed to Init for inMaxBodyPairs. Note you should really use a lower value, using this value will cost a lot of memory!
 	static constexpr uint		cMaxBodyPairsLimit = ~uint(0) / sizeof(BodyPairMap::KeyValue);
 
-public:
-	bool HasTreadContacts() const { return mHasTread.load(memory_order_relaxed); }
-	void PrepareTreadContacts(const uint32 *begin, const uint32 *end, float warmRatio);
-
 private:
-	atomic<bool> mHasTread { false };
-
 	/// Internal helper function to calculate the friction and non-penetration constraint properties. Templated to the motion type to reduce the amount of branches and calculations.
 	template <EMotionType Type1, EMotionType Type2>
 	JPH_INLINE void				TemplatedCalculateFrictionAndNonPenetrationConstraintProperties(ContactConstraint &ioConstraint, const ContactSettings &inSettings, float inDeltaTime, Vec3Arg inGravityDeltaTime, RMat44Arg inTransformBody1, RMat44Arg inTransformBody2, const Body &inBody1, const Body &inBody2);
 
+private:
 	/// Internal helper function to calculate the friction and non-penetration constraint properties.
 	inline void					CalculateFrictionAndNonPenetrationConstraintProperties(ContactConstraint &ioConstraint, const ContactSettings &inSettings, float inDeltaTime, Vec3Arg inGravityDeltaTime, RMat44Arg inTransformBody1, RMat44Arg inTransformBody2, const Body &inBody1, const Body &inBody2);
 

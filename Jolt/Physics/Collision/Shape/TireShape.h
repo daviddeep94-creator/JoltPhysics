@@ -17,7 +17,7 @@ JPH_NAMESPACE_BEGIN
 ///
 /// 内外圈双半径：
 ///   - 内圈半径 = 内部形状半径（轮胎半径），定碰撞点。
-///   - 外圈半径 = 内圈 + mNormalOuterRadiusExtra，定「多个体素法线加权合并」的范围。
+///   - 外圈半径 = 内圈 + mNormalOuterRadiusExtra，定义弹性胎面。
 class JPH_EXPORT TireShape final : public ConvexShape
 {
 public:
@@ -30,7 +30,7 @@ public:
 	// WheelPW creates a unique shape for each wheel. No vehicle pointers survive detachment.
 	struct Patch
 	{
-		float mLoad = 0.0f, mWeightSum = 0.0f, mPeak = 0.0f;
+		float mStiffness = 0.0f, mDamping = 0.0f;
 		LinearCurve mCompliance;
 		// Nearest tread plane on either side of the wheel, per signed grid axis.
 		float mPlane[6][2] = {};
@@ -44,7 +44,7 @@ public:
 	/// 轮胎半径（圆柱/球体的真实半径，不是 GetInnerRadius 的内切球半径）
 	float					GetTireRadius() const										{ return mRadius; }
 
-	/// 外圈半径（轮胎半径 + 余量，米），外圈内体素参与法线合并
+	/// 外圈半径（轮胎半径 + 余量，米），外圈内体素逐点受力
 	float					GetOuterRadius() const										{ return mOuterRadius; }
 
 	// See Shape::GetLocalBounds

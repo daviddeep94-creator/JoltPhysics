@@ -547,6 +547,8 @@ bool VehicleCollisionTesterCastPhysicalWheel::Collide(PhysicsSystem &inPhysicsSy
 	if (collector.mBody == nullptr)
 		return false;
 
+	if (collector.mPatch)
+		wheel->mPhysical->mTreadGap = Clamp(collector.mSuspensionLength, 0.0f, outer_radius - inner_radius);
 	outBody = const_cast<Body *>(collector.mBody);
 	outSubShapeID = collector.mSubShapeID2;
 	outContactPosition = collector.mContactPosition;

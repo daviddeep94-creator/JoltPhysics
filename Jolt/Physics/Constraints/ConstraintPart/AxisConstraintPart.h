@@ -645,7 +645,9 @@ public:
 		return false;
 	}
 
-	// Add velocity compliance after the contact patch has been normalized.
+	inline float GetAxisMass() const { return mEffectiveMass; }
+
+	// Soften a newly initialized constraint once.
 	inline void SetVelocitySoftness(float gamma)
 	{
 		mEffectiveMass /= 1.0f + gamma * mEffectiveMass;
