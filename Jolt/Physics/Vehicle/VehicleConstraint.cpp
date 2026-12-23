@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <Jolt/Jolt.h>
+#include <Jolt/Physics/Collision/Shape/TireShape.h>
 
 #include <Jolt/Physics/Vehicle/VehicleConstraint.h>
 #include <Jolt/Physics/Vehicle/VehicleController.h>
@@ -226,6 +227,8 @@ void VehicleConstraint::OnStep(const PhysicsStepListenerContext &inContext)
 			|| (mCurrentStep + wheel_index) % num_steps_between_collisions != 0)
 		{
 			// Simplified wheel contact test
+			if (w->mPhysical)
+				static_cast<const TireShape *>(w->mPhysical->mBody->GetShape())->mPatch.mPlanesValid = false;
 			if (!w->mContactBodyID.IsInvalid())
 			{
 				// Test if the body is still valid

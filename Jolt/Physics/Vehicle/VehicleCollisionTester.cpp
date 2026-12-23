@@ -16,6 +16,7 @@
 #include <Jolt/Physics/PhysicsSystem.h>
 
 #include <Jolt/Physics/Vehicle/PhysicalWheel.h>
+#include <Jolt/Physics/Collision/Shape/TireShape.h>
 
 JPH_NAMESPACE_BEGIN
 
@@ -153,6 +154,7 @@ public:
 	}
 
 	bool mPhysicalTire = false;
+	TireShape::Patch *mPatch = nullptr;
 	virtual void		AddHit(const CollideShapeResult &inResult) override
 	{
 		BodyLockRead lock(mPhysicsSystem.GetBodyLockInterfaceNoLock(), inResult.mBodyID2);
@@ -169,6 +171,16 @@ public:
 			const float gap = -inResult.mPenetrationDepth;
 			const Vec3 normal = -inResult.mPenetrationAxis.Normalized();
 			const float weight = max(0.0f, mNormalOuterRadius - mRadius - max(0.0f, gap));
+			if (mPatch && weight > 0.0f && body->IsStatic())
+			{
+				const Quat inv = body->GetRotation().Conjugated();
+				const Vec3 pos = inv * inResult.mContactPointOn2;
+				const int axis = pos.Abs().GetHighestComponentIndex();
+				const int face = 2 * axis + int(pos[axis] < 0.0f);
+				const int side = int((inv * mAxleDirection).Cross(pos)[axis] < 0.0f);
+				float &dist = mPatch->mPlane[face][side];
+				dist = min(dist, abs(pos[axis]));
+			}
 			mNormalAccum += normal * weight;
 			mNormalWeight += weight;
 			if (mBody == nullptr || gap < mSuspensionLength)
@@ -525,6 +537,12 @@ bool VehicleCollisionTesterCastPhysicalWheel::Collide(PhysicsSystem &inPhysicsSy
 	// mNoSlopeFilter=true：轮胎与任意方向物体碰撞，法线 = 体素→轮胎中心完整三维（不去分量）。
 	WheelShapeContactCollector collector(inPhysicsSystem, inOrigin, inDirection, Vec3::sAxisY(), 0.0f, inner_radius, inner_radius, half_width, axle_direction, is_cylinder, outer_radius, true);
 	collector.mPhysicalTire = wheel->mPhysical != nullptr;
+	if (collector.mPhysicalTire && outer_radius > inner_radius)
+	{
+		collector.mPatch = &static_cast<const TireShape *>(query_shape)->mPatch;
+		collector.mPatch->mPlanesValid = true;
+		for (auto &plane : collector.mPatch->mPlane) plane[0] = plane[1] = FLT_MAX;
+	}
 	inPhysicsSystem.GetNarrowPhaseQueryNoLock().CollideShape(query_shape, Vec3::sOne(), shape_transform, settings, inOrigin, collector, broadphase_layer_filter, object_layer_filter, body_filter);
 	if (collector.mBody == nullptr)
 		return false;

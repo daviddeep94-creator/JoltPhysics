@@ -32,6 +32,9 @@ public:
 	{
 		float mLoad = 0.0f, mWeightSum = 0.0f, mPeak = 0.0f;
 		LinearCurve mCompliance;
+		// Nearest tread plane on either side of the wheel, per signed grid axis.
+		float mPlane[6][2] = {};
+		bool mPlanesValid = false;
 	};
 	mutable Patch mPatch;
 
