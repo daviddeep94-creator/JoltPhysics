@@ -1,4 +1,4 @@
-﻿// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
+// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
 // SPDX-FileCopyrightText: 2022 Jorrit Rouwe
 // SPDX-License-Identifier: MIT
 
@@ -9,6 +9,7 @@
 #include <Jolt/Physics/Vehicle/WheeledVehicleController.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Vehicle/PhysicalWheel.h>
+#include <Jolt/Physics/Vehicle/WheelSuspension.h>
 #include <Jolt/Physics/StateRecorderImpl.h>
 #include <Jolt/Physics/Collision/Shape/VoxelShape.h>
 #include <Jolt/Physics/Collision/Shape/MutableCompoundShape.h>
@@ -34,6 +35,7 @@ TEST_SUITE("WheeledVehicleTests")
 		float mNormalOuterRadiusExtra = 0.0f;
 		float mDriveTorque = 1500.0f; // 物理轮轮毂电机：每轮电机扭矩（引擎+变速箱放大后的轮上扭矩量级）
 		float mFriction = 1.0f;
+		float mFrontLeftBreakImpulse = FLT_MAX;
         bool		mUseCastSphere = true;
 		float		mWheelRadius = 0.3f;
 		float		mWheelWidth = 0.1f;
@@ -50,6 +52,19 @@ TEST_SUITE("WheeledVehicleTests")
 		float		mLeftRightLimitedSlipRatio = 1.4f;
 		bool		mAntiRollbar = true;
 	};
+
+	static void DestroyPhysicalVehicle(PhysicsTestContext &inContext, VehicleConstraint &inVehicle)
+	{
+		PhysicsSystem *system = inContext.GetSystem();
+		system->RemoveStepListener(&inVehicle);
+		system->RemoveConstraint(&inVehicle);
+		for (Wheel *wheel : inVehicle.GetWheels())
+		{
+			system->RemoveConstraint(wheel->mPhysical->mSuspension);
+			CHECK(wheel->mPhysical->mSuspension == nullptr);
+		}
+		WheelPW::DestroyBodies(inContext.GetBodyInterface(), inVehicle);
+	}
 
 	// Helper function to create a vehicle
 	static VehicleConstraint *AddVehicle(PhysicsTestContext &inContext, VehicleSettings &inSettings)
@@ -101,6 +116,8 @@ TEST_SUITE("WheeledVehicleTests")
 				pw->mNormalOuterRadiusExtra = inSettings.mNormalOuterRadiusExtra;
 				pw->mDriveTorque = inSettings.mDriveTorque;
 				pw->mFriction = inSettings.mFriction;
+				if (w == fl)
+					pw->mBreakImpulse = inSettings.mFrontLeftBreakImpulse;
 			}
             w->mRadius = inSettings.mWheelRadius;
 			w->mWidth = inSettings.mWheelWidth;
@@ -161,6 +178,22 @@ TEST_SUITE("WheeledVehicleTests")
 			tester = new VehicleCollisionTesterRay(Layers::MOVING);
 		constraint->SetVehicleCollisionTester(tester);
 
+		// Only the vehicle receives OnStep. It updates each suspension before the controller.
+		if (inSettings.mPhysical >= 0)
+		{
+			auto *pw_tester = static_cast<const VehicleCollisionTesterCastPhysicalWheel *>(tester.GetPtr());
+			for (uint i = 0; i < 4; ++i)
+			{
+				Wheel *w = constraint->GetWheel(i);
+				const auto &ws = static_cast<const WheelSettingsPW &>(*w->GetSettings());
+				auto *s = new WheelSuspension(*car_body, *w->mPhysical->mBody, *car_body, *w->mPhysical,
+					ws.mPosition, ws.mSuspensionDirection, ws.mSuspensionRestLength, ws.mSuspensionMinLength,
+					ws.mSuspensionMaxLength, *pw_tester, i);
+				inContext.GetSystem()->AddConstraint(s);
+				CHECK(w->mPhysical->mSuspension == s);
+			}
+		}
+
 		// Add to the world
 		inContext.GetSystem()->AddConstraint(constraint);
 		inContext.GetSystem()->AddStepListener(constraint);
@@ -213,9 +246,7 @@ TEST_SUITE("WheeledVehicleTests")
                 CHECK(v->GetVehicleBody()->GetPosition().GetZ() > 0.3f);
                 // 对称障碍不要求向特定一侧漂移，接触由上方逐步检查。
             }
-            c.GetSystem()->RemoveStepListener(v);
-            c.GetSystem()->RemoveConstraint(v);
-            WheelPW::DestroyBodies(c.GetBodyInterface(), *v);
+            DestroyPhysicalVehicle(c, *v);
         }
     }
 
@@ -244,9 +275,7 @@ TEST_SUITE("WheeledVehicleTests")
             CHECK(v->GetVehicleBody()->GetPosition().GetZ() > 0.3f);
             CHECK(abs(q.Dot(w->mPhysical->mBody->GetRotation())) < 0.9999f);
             CHECK(w->mPhysical->mBody->GetPosition().GetY() > 0.2f);
-            c.GetSystem()->RemoveStepListener(v);
-            c.GetSystem()->RemoveConstraint(v);
-            WheelPW::DestroyBodies(c.GetBodyInterface(), *v);
+            DestroyPhysicalVehicle(c, *v);
         }
     }
 
@@ -326,9 +355,7 @@ TEST_SUITE("WheeledVehicleTests")
                     CHECK(abs(yaw) > 5.0f);
                     CHECK(abs(surface) < 20.0f);
                 }
-                c.GetSystem()->RemoveStepListener(v);
-                c.GetSystem()->RemoveConstraint(v);
-                WheelPW::DestroyBodies(c.GetBodyInterface(), *v);
+                DestroyPhysicalVehicle(c, *v);
             }
         }
     }
@@ -376,9 +403,7 @@ TEST_SUITE("WheeledVehicleTests")
                 CHECK(car->GetAngularVelocity().Length() < 0.02f);
             }
         }
-        c.GetSystem()->RemoveStepListener(v);
-        c.GetSystem()->RemoveConstraint(v);
-        WheelPW::DestroyBodies(c.GetBodyInterface(), *v);
+        DestroyPhysicalVehicle(c, *v);
     }
 
     TEST_CASE("PhysicalWheelVoxelRest")
@@ -412,9 +437,7 @@ TEST_SUITE("WheeledVehicleTests")
                 CHECK(wb->GetLinearVelocity().Length() < 0.01f);
                 CHECK(wb->GetAngularVelocity().Length() < 0.01f);
             }
-            c.GetSystem()->RemoveStepListener(v);
-            c.GetSystem()->RemoveConstraint(v);
-            WheelPW::DestroyBodies(c.GetBodyInterface(), *v);
+            DestroyPhysicalVehicle(c, *v);
         }
     }
 
@@ -474,11 +497,123 @@ TEST_SUITE("WheeledVehicleTests")
             controller->SetDriverInput(0, 0, 1, 0);
             c.Simulate(2.0f);
             CHECK(abs(car->GetLinearVelocity().GetZ()) < speed);
-            c.GetSystem()->RemoveStepListener(v);
-            c.GetSystem()->RemoveConstraint(v);
-            WheelPW::DestroyBodies(c.GetBodyInterface(), *v);
+            DestroyPhysicalVehicle(c, *v);
         }
     }
+
+	TEST_CASE("PhysicalWheelSuspensionSplit")
+	{
+		PhysicsTestContext c;
+		c.ZeroGravity();
+		VehicleSettings settings;
+		settings.mPhysical = 0;
+		Ref<VehicleConstraint> v = AddVehicle(c, settings);
+		Body *car = v->GetVehicleBody();
+		auto *controller = static_cast<WheeledVehicleController *>(v->GetController());
+		controller->SetDriverInput(1, 0, 0, 0);
+		c.SimulateSingleStep();
+
+		// Keep the new island clear of the chassis, preserving both world anchors.
+		Body &rear = c.CreateBox(RVec3(0, 1.32f, -1.4f), Quat::sIdentity(), EMotionType::Dynamic,
+			EMotionQuality::Discrete, Layers::MOVING, Vec3(0.7f, 0.1f, 0.2f));
+		Vec3 local[2];
+		for (uint i : { BL_WHEEL, BR_WHEEL })
+		{
+			WheelPW &w = *v->GetWheel(i)->mPhysical;
+			CHECK(w.mMotor.IsActive());
+			RVec3 anchor = car->GetWorldTransform() * w.GetSettings()->mPosition;
+			local[i - BL_WHEEL] = Vec3(rear.GetWorldTransform().InversedRotationTranslation() * anchor);
+			w.mSuspension->Rebind(rear, local[i - BL_WHEEL]);
+			CHECK(w.mSuspension->GetBody1() == &rear);
+			CHECK_FALSE(w.mMotor.IsActive());
+			CHECK_FALSE(w.mBody->GetCollisionGroup().CanCollide(rear.GetCollisionGroup()));
+			CHECK(w.mBody->GetCollisionGroup().CanCollide(car->GetCollisionGroup()));
+			w.mBody->SetAngularVelocity(w.mWorldRight * 5.0f);
+		}
+
+		// Move just the island. Its wheels must follow through the guide constraints.
+		rear.SetLinearVelocity(Vec3(0, 0, -2));
+		c.SimulateSingleStep();
+		for (uint i : { BL_WHEEL, BR_WHEEL })
+			CHECK_FALSE(v->GetWheel(i)->mPhysical->mMotor.IsActive());
+		controller->SetDriverInput(0, 0, 1, 1);
+		c.Simulate(0.25f);
+		CHECK(rear.GetPosition().GetZ() < -1.6f);
+		for (uint i : { BL_WHEEL, BR_WHEEL })
+		{
+			WheelPW &w = *v->GetWheel(i)->mPhysical;
+			CHECK_FALSE(w.mDetached);
+			CHECK(w.mBrakeImpulse == 0.0f);
+			CHECK(w.mBody->GetAngularVelocity().Length() > 4.0f);
+			Vec3 delta = Vec3(rear.GetWorldTransform().InversedRotationTranslation() * w.mBody->GetCenterOfMassPosition()) - local[i - BL_WHEEL];
+			CHECK(delta.Cross(w.GetSettings()->mSuspensionDirection).Length() < 0.01f);
+			CHECK(w.GetSuspensionLength() >= settings.mSuspensionMinLength - 0.01f);
+			CHECK(w.GetSuspensionLength() <= settings.mSuspensionMaxLength + 0.01f);
+		}
+
+		// Destroying one mount must not prevent the other front wheel from driving.
+		WheelPW &front = *v->GetWheel(FL_WHEEL)->mPhysical;
+		front.mSuspension->Detach();
+		front.mSuspension->Rebind(rear, Vec3::sZero());
+		controller->SetDriverInput(1, 0, 0, 0);
+		c.SimulateSingleStep();
+		CHECK(front.mSuspension->IsDetached());
+		CHECK(front.mDetached);
+		CHECK_FALSE(front.mMotor.IsActive());
+		CHECK(v->GetWheel(FR_WHEEL)->mPhysical->mMotor.IsActive());
+		DestroyPhysicalVehicle(c, *v);
+	}
+
+	TEST_CASE("PhysicalWheelBreakImpulse")
+	{
+		PhysicsTestContext c;
+		c.CreateFloor();
+		VehicleSettings settings;
+		settings.mPhysical = 0;
+		settings.mFrontLeftBreakImpulse = 1.0f;
+		Ref<VehicleConstraint> v = AddVehicle(c, settings);
+		WheelPW &w = *v->GetWheel(FL_WHEEL)->mPhysical;
+		c.SimulateSingleStep();
+		CHECK_FALSE(w.mDetached);
+		CHECK(w.mBody->GetMotionProperties()->GetInverseInertiaDiagonal().GetX() == 0.0f);
+		for (int i = 0; i < 120 && !w.mDetached; ++i)
+			c.SimulateSingleStep();
+		CHECK(w.mDetached);
+		CHECK(w.mSuspension->IsDetached());
+		CHECK_FALSE(w.mSuspension->IsActive());
+		CHECK_FALSE(w.HasContact());
+		CHECK(w.mBody->GetMotionProperties()->GetInverseInertiaDiagonal().GetX() > 0.0f);
+		CHECK_FALSE(v->GetWheel(FR_WHEEL)->mPhysical->mDetached);
+		DestroyPhysicalVehicle(c, *v);
+	}
+
+	TEST_CASE("PhysicalWheelBrakeImpulse")
+	{
+		// Without ground friction, a full brake should stop spin in one step without reversing it.
+		for (float spin : { -5.0f, 5.0f })
+		{
+			CAPTURE(spin);
+			PhysicsTestContext c;
+			c.ZeroGravity();
+			VehicleSettings settings;
+			settings.mPhysical = 0;
+			Ref<VehicleConstraint> v = AddVehicle(c, settings);
+			for (Wheel *wheel : v->GetWheels())
+				wheel->mPhysical->SetAngularVelocity(spin);
+			auto *controller = static_cast<WheeledVehicleController *>(v->GetController());
+			controller->SetDriverInput(0, 0, 0, 1);
+			c.SimulateSingleStep();
+			for (uint i : { FL_WHEEL, FR_WHEEL })
+				CHECK(v->GetWheel(i)->mPhysical->mBody->GetAngularVelocity().Length() > 4.9f);
+			for (uint i : { BL_WHEEL, BR_WHEEL })
+				CHECK(v->GetWheel(i)->mPhysical->mBody->GetAngularVelocity().Length() < 0.05f);
+			controller->SetDriverInput(0, 0, 1, 0);
+			c.SimulateSingleStep();
+			for (Wheel *wheel : v->GetWheels())
+				CHECK(wheel->mPhysical->mBody->GetAngularVelocity().Length() < 0.05f);
+			DestroyPhysicalVehicle(c, *v);
+		}
+	}
 
     TEST_CASE("TestBasicWheeledVehicle")
 	{
@@ -725,9 +860,7 @@ TEST_SUITE("WheeledVehicleTests")
 			c.Simulate(2.0f);
 			// 翻转 180° 后车头朝 -Z；驱动应沿车头方向（-Z）前进
 			CHECK(z0 - car->GetPosition().GetZ() > 1.0f);
-			c.GetSystem()->RemoveStepListener(v);
-			c.GetSystem()->RemoveConstraint(v);
-			WheelPW::DestroyBodies(c.GetBodyInterface(), *v);
+			DestroyPhysicalVehicle(c, *v);
 		}
 	}
 
@@ -770,9 +903,7 @@ TEST_SUITE("WheeledVehicleTests")
 					wb->GetPosition().GetY(), wb->GetLinearVelocity().GetY(), w->GetAngularVelocity(),
 					w->GetSuspensionLength(), w->GetContactBodyID().IsInvalid() ? 0 : 1, wb->GetFriction(), w->GetSuspensionLambda());
 			}
-			c.GetSystem()->RemoveStepListener(v);
-			c.GetSystem()->RemoveConstraint(v);
-			WheelPW::DestroyBodies(c.GetBodyInterface(), *v);
+			DestroyPhysicalVehicle(c, *v);
 		}
 	}
 

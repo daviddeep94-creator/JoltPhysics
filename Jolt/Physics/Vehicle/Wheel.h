@@ -123,6 +123,7 @@ public:
 
 protected:
 	friend class VehicleConstraint;
+	friend class WheelSuspension;
 
 	RefConst<WheelSettings>	mSettings;									///< Configuration settings for this wheel
 	BodyID					mContactBodyID;								///< ID of body for ground

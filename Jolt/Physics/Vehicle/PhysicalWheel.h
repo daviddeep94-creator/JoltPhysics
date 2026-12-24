@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT
 #pragma once
 #include <Jolt/Physics/Vehicle/WheeledVehicleController.h>
 #include <Jolt/Physics/Collision/CollisionGroup.h>
@@ -6,6 +6,7 @@
 
 JPH_NAMESPACE_BEGIN
 class BodyInterface;
+class WheelSuspension;
 class JPH_EXPORT WheelSettingsPW final : public WheelSettingsWV
 {
     JPH_DECLARE_SERIALIZABLE_VIRTUAL(JPH_EXPORT, WheelSettingsPW)
@@ -33,22 +34,18 @@ public:
     static bool CreateBodies(BodyInterface &bi, VehicleConstraint &v);
     static void DestroyBodies(BodyInterface &bi, VehicleConstraint &v);
     Body *mBody = nullptr; // Owned by the world between CreateBodies and DestroyBodies.
-    Body *mCar = nullptr; // 车身刚体：自转角速度投影/(引擎扭矩)角冲量施加
-    Vec3 mWorldRight; // 本步世界轮轴（滚动轴），OnStep 缓存
+    WheelSuspension *mSuspension = nullptr; // Non-owning; remove before destroying the wheels.
+    bool IsDriven() const;
+    float GetSuspensionLambda() const override;
+    Vec3 mWorldRight; // 本步世界轮轴（滚动轴），由 WheelSuspension::OnStep 缓存
     uint mIndex = 0;
     float mBrakeBudget = 0, mBrakeImpulse = 0; // 单步制动角冲量上限、已用量
     float mWeightImpulse = 0;
     float mTreadGap = 0.0f; // Loaded radius above the core, from the closest tread hit.
-    float mMotorTargetOmega = 0.0f; // 相对车身的目标自转角速度（rad/s），+ 为前进
+    float mMotorTargetOmega = 0.0f; // 相对锚体的目标自转角速度（rad/s），+ 为前进
     float mMotorTorqueLimit = 0.0f; // 电机扭矩上限（N·m），0 = 关闭
     AngleConstraintPart mMotor; // 轮毂电机：与 Hinge/SixDOF 电机同源的角度约束
-    bool mDetached = false; // 断轴后置位：轮胎变独立刚体，不再对车身施加悬挂/保持/摩擦约束
-    AxisConstraintPart mExtra[3]; // two guides and extension stop
-    void Setup(Body &car, float dt);
-    void Warm(Body &car, float ratio);
-    bool Velocity(Body &car, float dt);
-    bool Position(VehicleConstraint &v, float beta);
-    float GetSuspensionLambda() const override;
+    bool mDetached = false; // 断轴后置位：轮胎变独立刚体，不再对锚体施加悬挂/保持/摩擦约束
     Vec3 GetTireContactVelocity(const VehicleConstraint &) const override;
     float GetAngularVelocity() const override;
     void SetAngularVelocity(float inVelocity) override;
@@ -60,7 +57,6 @@ public:
 private:
     CollisionGroup mPreviousGroup;
     Array<uint64> mBits;
-    Vec3 mAxis[3];
     Vec3 mRestoreInverseInertia; // 断轴时恢复的原始惯量（创建时保存）
     RefConst<Shape> MakeShape(const WheelSettingsPW &s);
 };

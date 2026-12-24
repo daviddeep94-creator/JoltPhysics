@@ -1,4 +1,4 @@
-﻿// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
+// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
 // SPDX-FileCopyrightText: 2021 Jorrit Rouwe
 // SPDX-License-Identifier: MIT
 
@@ -14,6 +14,7 @@
 #include <Jolt/Core/Factory.h>
 
 #include <Jolt/Physics/Vehicle/PhysicalWheel.h>
+#include <Jolt/Physics/Vehicle/WheelSuspension.h>
 
 JPH_NAMESPACE_BEGIN
 
@@ -182,20 +183,6 @@ void VehicleConstraint::OnStep(const PhysicsStepListenerContext &inContext)
 	// Callback on our controller
 	mController->PreCollide(inContext.mDeltaTime, *inContext.mPhysicsSystem);
 
-	// 物理轮：缓存滚动轴世界方向，并把标量轮速同步为刚体真实自转（滑移/睡眠判定用）。
-	for (Wheel *w : mWheels)
-		if (WheelPW *pw = w->mPhysical)
-		{
-			if (pw->mDetached) continue;
-			// Position 已把轮轴转到上一帧的转向姿态，角速度仍在上一求解步的世界轴上。
-			// 在接触求解之前同步到实际轮轴，保留自旋，禁止旧轴残量产生侧滑。
-			Vec3 axis = pw->mBody->GetRotation() * Vec3::sAxisY();
-			Vec3 carrier = mBody->GetAngularVelocity();
-			float spin = (pw->mBody->GetAngularVelocity() - carrier).Dot(pw->mWorldRight);
-			pw->mWorldRight = axis;
-			pw->mBody->SetAngularVelocityClamped(carrier + axis * spin);
-			w->mAngularVelocity = -spin;
-		}
 	// Calculate if this constraint is active by checking if our main vehicle body is active or any of the bodies we touch are active
 	mIsActive = mBody->IsActive();
 
@@ -204,31 +191,28 @@ void VehicleConstraint::OnStep(const PhysicsStepListenerContext &inContext)
 
 	RMat44 body_transform = mBody->GetWorldTransform();
 
-	// Test collision for wheels
+	// Test collision for virtual wheels; physical wheels are tested by their own WheelSuspension.
 	for (uint wheel_index = 0; wheel_index < mWheels.size(); ++wheel_index)
 	{
 		Wheel *w = mWheels[wheel_index];
-		const WheelSettings *settings = w->mSettings;
-
-		// 断轴脱离的轮胎已是独立刚体：不再做悬挂 cast、不更新接触、不施加任何约束力。
-		// 它的碰撞/摩擦由刚体接触自动产生（轮胎在 Moving 层，与地形/碎块都开碰撞）。
-		if (WheelPW *pw = w->mPhysical; pw && pw->mDetached)
+		if (WheelPW *pw = w->mPhysical)
+		{
+			// Step listeners may run in parallel. Sample each tire synchronously before PostCollide.
+			if (pw->mSuspension) pw->mSuspension->OnStep(inContext);
 			continue;
+		}
+		const WheelSettings *settings = w->mSettings;
 
 		// Calculate suspension origin and direction
 		RVec3 ws_origin = body_transform * settings->mPosition;
 		Vec3 ws_direction = body_transform.Multiply3x3(settings->mSuspensionDirection);
 
 		// Test if we need to update this wheel
-		RVec3 probe_origin = w->mPhysical? w->mPhysical->mBody->GetCenterOfMassPosition() : ws_origin;
-        float probe_length = settings->mSuspensionMaxLength;
-        float &query_length = w->mPhysical? probe_length : w->mSuspensionLength;
-        if (num_steps_between_collisions == 0
+		float &query_length = w->mSuspensionLength;
+		if (num_steps_between_collisions == 0
 			|| (mCurrentStep + wheel_index) % num_steps_between_collisions != 0)
 		{
 			// Simplified wheel contact test
-			if (w->mPhysical)
-				static_cast<const TireShape *>(w->mPhysical->mBody->GetShape())->mPatch.mPlanesValid = false;
 			if (!w->mContactBodyID.IsInvalid())
 			{
 				// Test if the body is still valid
@@ -243,7 +227,7 @@ void VehicleConstraint::OnStep(const PhysicsStepListenerContext &inContext)
 				else
 				{
 					// Extrapolate the wheel contact properties
-					mVehicleCollisionTester->PredictContactProperties(*inContext.mPhysicsSystem, *this, wheel_index, probe_origin, ws_direction, mBody->GetID(), w->mContactBody, w->mContactSubShapeID, w->mContactPosition, w->mContactNormal, query_length);
+					mVehicleCollisionTester->PredictContactProperties(*inContext.mPhysicsSystem, *this, wheel_index, ws_origin, ws_direction, mBody->GetID(), w->mContactBody, w->mContactSubShapeID, w->mContactPosition, w->mContactNormal, query_length);
 				}
 			}
 		}
@@ -256,20 +240,12 @@ void VehicleConstraint::OnStep(const PhysicsStepListenerContext &inContext)
 			query_length = settings->mSuspensionMaxLength;
 
 			// Test collision to find the floor
-			if (mVehicleCollisionTester->Collide(*inContext.mPhysicsSystem, *this, wheel_index, probe_origin, ws_direction, mBody->GetID(), w->mContactBody, w->mContactSubShapeID, w->mContactPosition, w->mContactNormal, query_length))
+			if (mVehicleCollisionTester->Collide(*inContext.mPhysicsSystem, *this, wheel_index, ws_origin, ws_direction, mBody->GetID(), w->mContactBody, w->mContactSubShapeID, w->mContactPosition, w->mContactNormal, query_length))
 			{
 				// Store ID (pointer is not valid outside of the simulation step)
 				w->mContactBodyID = w->mContactBody->GetID();
 			}
 		}
-
-        if (WheelPW *pw = w->mPhysical)
-        {
-            mIsActive |= pw->mBody->IsActive();
-            w->mSuspensionLength = Vec3(pw->mBody->GetCenterOfMassPosition() - ws_origin).Dot(ws_direction);
-            Vec3 gravity = mIsGravityOverridden? mGravityOverride : inContext.mPhysicsSystem->GetGravity();
-            pw->mWeightImpulse = w->mContactBody? -gravity.Dot(w->mContactNormal) * inContext.mDeltaTime / pw->mBody->GetMotionProperties()->GetInverseMass() : 0;
-        }
 
 		if (w->mContactBody != nullptr)
 		{
@@ -315,7 +291,8 @@ void VehicleConstraint::OnStep(const PhysicsStepListenerContext &inContext)
 		Wheel *lw = mWheels[r.mLeftWheel];
 		Wheel *rw = mWheels[r.mRightWheel];
 
-		if (lw->mContactBody != nullptr && rw->mContactBody != nullptr)
+		if (lw->mContactBody != nullptr && rw->mContactBody != nullptr
+			&& (!lw->mPhysical || lw->mPhysical->IsDriven()) && (!rw->mPhysical || rw->mPhysical->IsDriven()))
 		{
 			// Calculate the impulse to apply based on the difference in suspension length
 			float difference = rw->mSuspensionLength - lw->mSuspensionLength;
@@ -343,7 +320,7 @@ void VehicleConstraint::OnStep(const PhysicsStepListenerContext &inContext)
 		bool allow_sleep = mController->AllowSleep();
 		if (allow_sleep)
 			for (const Wheel *w : mWheels)
-				if (abs(w->mAngularVelocity) > DegreesToRadians(10.0f))
+				if (w->mPhysical == nullptr && abs(w->mAngularVelocity) > DegreesToRadians(10.0f))
 				{
 					allow_sleep = false;
 					break;
@@ -362,15 +339,8 @@ void VehicleConstraint::BuildIslands(uint32 inConstraintIndex, IslandBuilder &io
 	BodyID *body_ids = (BodyID *)JPH_STACK_ALLOC((2 * mWheels.size() + 1) * sizeof(BodyID));
 	int num_bodies = 0;
 	bool needs_to_activate = false;
-    for (const Wheel *w : mWheels)
-        if (const WheelPW *pw = w->mPhysical)
-        {
-            if (pw->mDetached) continue; // 脱离轮是独立刚体，靠刚体接触自己链接 island，不再由约束强制链接
-            body_ids[num_bodies++] = pw->mBody->GetID();
-            needs_to_activate |= !pw->mBody->IsActive();
-        }
 	for (const Wheel *w : mWheels)
-		if (w->mContactBody != nullptr)
+		if (w->mPhysical == nullptr && w->mContactBody != nullptr)
 		{
 			// Avoid adding duplicates
 			bool duplicate = false;
@@ -466,9 +436,8 @@ void VehicleConstraint::SetupVelocityConstraint(float inDeltaTime)
 	RMat44 body_transform = mBody->GetWorldTransform();
 
 	for (Wheel *w : mWheels)
-		if (WheelPW *pw = w->mPhysical)
-            pw->Setup(*mBody, inDeltaTime);
-        else if (w->mContactBody != nullptr)
+		if (w->mPhysical) continue;
+		else if (w->mContactBody != nullptr)
 		{
 			const WheelSettings *settings = w->mSettings;
 
@@ -567,11 +536,7 @@ void VehicleConstraint::ResetWarmStart()
 {
 	for (Wheel *w : mWheels)
 	{
-        if (w->mPhysical)
-        {
-            for (auto &part : w->mPhysical->mExtra) part.Deactivate();
-            w->mPhysical->mMotor.Deactivate();
-        }
+        if (w->mPhysical) continue;
         w->mSuspensionPart.Deactivate();
 		w->mSuspensionMaxUpPart.Deactivate();
 		w->mLongitudinalPart.Deactivate();
@@ -584,9 +549,8 @@ void VehicleConstraint::ResetWarmStart()
 void VehicleConstraint::WarmStartVelocityConstraint(float inWarmStartImpulseRatio)
 {
 	for (Wheel *w : mWheels)
-		if (WheelPW *pw = w->mPhysical)
-            pw->Warm(*mBody, inWarmStartImpulseRatio);
-        else if (w->mContactBody != nullptr)
+		if (w->mPhysical) continue;
+		else if (w->mContactBody != nullptr)
 		{
 			Vec3 neg_contact_normal = -w->mContactNormal;
 
@@ -605,9 +569,8 @@ bool VehicleConstraint::SolveVelocityConstraint(float inDeltaTime)
 
 	// Solve suspension
 	for (Wheel *w : mWheels)
-		if (WheelPW *pw = w->mPhysical)
-            impulse |= pw->Velocity(*mBody, inDeltaTime);
-        else if (w->mContactBody != nullptr)
+		if (w->mPhysical) continue;
+		else if (w->mContactBody != nullptr)
 		{
 			Vec3 neg_contact_normal = -w->mContactNormal;
 
@@ -637,9 +600,8 @@ bool VehicleConstraint::SolvePositionConstraint(float inDeltaTime, float inBaumg
 	RMat44 body_transform = mBody->GetWorldTransform();
 
 	for (Wheel *w : mWheels)
-		if (WheelPW *pw = w->mPhysical)
-            impulse |= pw->Position(*this, inBaumgarte);
-        else if (w->mContactBody != nullptr)
+		if (w->mPhysical) continue;
+		else if (w->mContactBody != nullptr)
 		{
 			const WheelSettings *settings = w->mSettings;
 
@@ -708,10 +670,12 @@ void VehicleConstraint::SaveState(StateRecorder &inStream) const
 			inStream.Write(w->mPhysical->mMotorTargetOmega);
 			inStream.Write(w->mPhysical->mMotorTorqueLimit);
 			w->mPhysical->mMotor.SaveState(inStream);
-			for (auto &part : w->mPhysical->mExtra) part.SaveState(inStream);
 		}
-        w->mSuspensionPart.SaveState(inStream);
-		w->mSuspensionMaxUpPart.SaveState(inStream);
+		if (!w->mPhysical)
+		{
+			w->mSuspensionPart.SaveState(inStream);
+			w->mSuspensionMaxUpPart.SaveState(inStream);
+		}
 		w->mLongitudinalPart.SaveState(inStream);
 		w->mLateralPart.SaveState(inStream);
 	}
@@ -745,10 +709,12 @@ void VehicleConstraint::RestoreState(StateRecorder &inStream)
 			inStream.Read(w->mPhysical->mMotorTargetOmega);
 			inStream.Read(w->mPhysical->mMotorTorqueLimit);
 			w->mPhysical->mMotor.RestoreState(inStream);
-			for (auto &part : w->mPhysical->mExtra) part.RestoreState(inStream);
 		}
-        w->mSuspensionPart.RestoreState(inStream);
-		w->mSuspensionMaxUpPart.RestoreState(inStream);
+		if (!w->mPhysical)
+		{
+			w->mSuspensionPart.RestoreState(inStream);
+			w->mSuspensionMaxUpPart.RestoreState(inStream);
+		}
 		w->mLongitudinalPart.RestoreState(inStream);
 		w->mLateralPart.RestoreState(inStream);
 	}

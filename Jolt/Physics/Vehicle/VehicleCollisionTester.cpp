@@ -1,4 +1,4 @@
-﻿// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
+// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
 // SPDX-FileCopyrightText: 2021 Jorrit Rouwe
 // SPDX-License-Identifier: MIT
 
@@ -470,7 +470,22 @@ void VehicleCollisionTesterCastCylinder::PredictContactProperties(PhysicsSystem 
 	}
 }
 
-bool VehicleCollisionTesterCastPhysicalWheel::Collide(PhysicsSystem &inPhysicsSystem, const VehicleConstraint &inVehicleConstraint, uint inWheelIndex, RVec3Arg inOrigin, Vec3Arg inDirection, const BodyID &inVehicleBodyID, Body *&outBody, SubShapeID &outSubShapeID, RVec3 &outContactPosition, Vec3 &outContactNormal, float &outSuspensionLength) const
+bool VehicleCollisionTesterCastPhysicalWheel::Collide(PhysicsSystem &inPhysicsSystem, const VehicleConstraint &inVehicleConstraint, uint inWheelIndex, RVec3Arg inOrigin, Vec3Arg inDirection, const BodyID &, Body *&outBody, SubShapeID &outSubShapeID, RVec3 &outContactPosition, Vec3 &outContactNormal, float &outSuspensionLength) const
+{
+	const Wheel *wheel = inVehicleConstraint.GetWheel(inWheelIndex);
+	if (!wheel->mPhysical || !wheel->mPhysical->mBody || wheel->mPhysical->mDetached) return false;
+	const WheelSettings *wheel_settings = wheel->GetSettings();
+	float tread_gap = 0.0f;
+	bool hit = CollidePhysicalWheel(inPhysicsSystem, *wheel->mPhysical->mBody,
+		wheel->mPhysical->mBody->GetCollisionGroup(), inWheelIndex,
+		wheel_settings->mWidth, wheel_settings->mSuspensionMaxLength,
+		inOrigin, inDirection, outBody, outSubShapeID, outContactPosition,
+		outContactNormal, outSuspensionLength, tread_gap);
+	wheel->mPhysical->mTreadGap = tread_gap;
+	return hit;
+}
+
+bool VehicleCollisionTesterCastPhysicalWheel::CollidePhysicalWheel(PhysicsSystem &inPhysicsSystem, const Body &inWheelBody, const CollisionGroup &inGroup, uint inWheelIndex, float inWidth, float inMaxSuspensionLength, RVec3Arg inOrigin, Vec3Arg inDirection, Body *&outBody, SubShapeID &outSubShapeID, RVec3 &outContactPosition, Vec3 &outContactNormal, float &outSuspensionLength, float &outTreadGap) const
 {
 	const DefaultBroadPhaseLayerFilter default_broadphase_layer_filter = inPhysicsSystem.GetDefaultBroadPhaseLayerFilter(mObjectLayer);
 	const BroadPhaseLayerFilter &broadphase_layer_filter = mBroadPhaseLayerFilter != nullptr? *mBroadPhaseLayerFilter : default_broadphase_layer_filter;
@@ -478,82 +493,57 @@ bool VehicleCollisionTesterCastPhysicalWheel::Collide(PhysicsSystem &inPhysicsSy
 	const DefaultObjectLayerFilter default_object_layer_filter = inPhysicsSystem.GetDefaultLayerFilter(mObjectLayer);
 	const ObjectLayerFilter &object_layer_filter = mObjectLayerFilter != nullptr? *mObjectLayerFilter : default_object_layer_filter;
 
-	// 物理轮与任意方向物体碰撞：用车辆碰撞组过滤同车 body（底盘 + 其它轮），其余全部参与。
-	const Wheel *wheel = inVehicleConstraint.GetWheel(inWheelIndex);
+	// 物理轮与任意方向物体碰撞：用同车碰撞组过滤锚体与兄弟轮，其余全部参与。
 	class PhysicalWheelFilter final : public BodyFilter
 	{
 	public:
-		PhysicalWheelFilter(const VehicleConstraint &v, const BodyFilter *f) : vehicle(v), filter(f) { }
+		PhysicalWheelFilter(const CollisionGroup &g, const BodyFilter *f) : group(g), filter(f) { }
 		bool ShouldCollide(const BodyID &id) const override { return !filter || filter->ShouldCollide(id); }
 		bool ShouldCollideLocked(const Body &body) const override
 		{
-			return vehicle.GetVehicleBody()->GetCollisionGroup().CanCollide(body.GetCollisionGroup())
+			return group.CanCollide(body.GetCollisionGroup())
 				&& (!filter || filter->ShouldCollideLocked(body));
 		}
-		const VehicleConstraint &vehicle;
+		const CollisionGroup &group;
 		const BodyFilter *filter;
-	} physical_filter(inVehicleConstraint, mBodyFilter);
-	const IgnoreSingleBodyFilter default_body_filter(inVehicleBodyID);
-	const BodyFilter &body_filter = wheel->mPhysical? static_cast<const BodyFilter &>(physical_filter) : (mBodyFilter? *mBodyFilter : default_body_filter);
+	} physical_filter(inGroup, mBodyFilter);
 
-	const WheelSettings *wheel_settings = wheel->GetSettings();
+	const TireShape *tire = static_cast<const TireShape *>(inWheelBody.GetShape());
 	bool is_cylinder = inWheelIndex < mWheelShapes.size() && mWheelShapes[inWheelIndex] == 0;
-	float inner_radius = inWheelIndex < mInnerRadii.size() && mInnerRadii[inWheelIndex] > 0.0f? mInnerRadii[inWheelIndex] : wheel_settings->mRadius;
+	float inner_radius = inWheelIndex < mInnerRadii.size() && mInnerRadii[inWheelIndex] > 0.0f? mInnerRadii[inWheelIndex] : tire->GetTireRadius();
 	float outer_radius = inWheelIndex < mOuterRadii.size()? mOuterRadii[inWheelIndex] : 0.0f;
-	float half_width = 0.5f * wheel_settings->mWidth;
-	float convex_radius = min(half_width, inner_radius) * mConvexRadiusFraction;
+	float half_width = 0.5f * inWidth;
 
 	// Use the actual TireShape so voxel queries share the rigid body's center-line contacts.
-	RMat44 shape_transform;
-	const Shape *query_shape = nullptr;
-	CylinderShape cylinder(half_width, inner_radius, convex_radius);
-	cylinder.SetEmbedded();
-	SphereShape sphere(inner_radius);
-	sphere.SetEmbedded();
-	if (wheel->mPhysical)
-	{
-		query_shape = wheel->mPhysical->mBody->GetShape();
-		shape_transform = wheel->mPhysical->mBody->GetCenterOfMassTransform();
-	}
-	else if (is_cylinder)
-	{
-		shape_transform = inVehicleConstraint.GetWheelWorldTransform(inWheelIndex, Vec3::sAxisY(), Vec3::sAxisX());
-		shape_transform.SetTranslation(inOrigin);
-		query_shape = &cylinder;
-	}
-	else
-	{
-		shape_transform = RMat44::sTranslation(inOrigin);
-		query_shape = &sphere;
-	}
+	RMat44 shape_transform = inWheelBody.GetCenterOfMassTransform();
 
 	// 轮轴方向（圆柱法线去宽分量用；球体忽略）。
 	Vec3 axle_direction = shape_transform.Multiply3x3(Vec3::sAxisY());
 
 	CollideShapeSettings settings;
-	settings.mMaxSeparationDistance = wheel->mPhysical? 0.02f : wheel_settings->mSuspensionMaxLength;
+	settings.mMaxSeparationDistance = 0.02f;
 	settings.mQueryOnly = true;
 
 	// mNoSlopeFilter=true：轮胎与任意方向物体碰撞，法线 = 体素→轮胎中心完整三维（不去分量）。
 	WheelShapeContactCollector collector(inPhysicsSystem, inOrigin, inDirection, Vec3::sAxisY(), 0.0f, inner_radius, inner_radius, half_width, axle_direction, is_cylinder, outer_radius, true);
-	collector.mPhysicalTire = wheel->mPhysical != nullptr;
-	if (collector.mPhysicalTire && outer_radius > inner_radius)
+	collector.mPhysicalTire = true;
+	if (outer_radius > inner_radius)
 	{
-		collector.mPatch = &static_cast<const TireShape *>(query_shape)->mPatch;
+		collector.mPatch = &tire->mPatch;
 		collector.mPatch->mPlanesValid = true;
 		for (auto &plane : collector.mPatch->mPlane) plane[0] = plane[1] = FLT_MAX;
 	}
-	inPhysicsSystem.GetNarrowPhaseQueryNoLock().CollideShape(query_shape, Vec3::sOne(), shape_transform, settings, inOrigin, collector, broadphase_layer_filter, object_layer_filter, body_filter);
+	inPhysicsSystem.GetNarrowPhaseQueryNoLock().CollideShape(tire, Vec3::sOne(), shape_transform, settings, inOrigin, collector, broadphase_layer_filter, object_layer_filter, physical_filter);
 	if (collector.mBody == nullptr)
 		return false;
 
 	if (collector.mPatch)
-		wheel->mPhysical->mTreadGap = Clamp(collector.mSuspensionLength, 0.0f, outer_radius - inner_radius);
+		outTreadGap = Clamp(collector.mSuspensionLength, 0.0f, outer_radius - inner_radius);
 	outBody = const_cast<Body *>(collector.mBody);
 	outSubShapeID = collector.mSubShapeID2;
 	outContactPosition = collector.mContactPosition;
 	outContactNormal = collector.GetContactNormal();
-	outSuspensionLength = Clamp(collector.mSuspensionLength, 0.0f, wheel_settings->mSuspensionMaxLength);
+	outSuspensionLength = Clamp(collector.mSuspensionLength, 0.0f, inMaxSuspensionLength);
 
 	return true;
 }

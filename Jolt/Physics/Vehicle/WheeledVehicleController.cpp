@@ -1,4 +1,4 @@
-﻿// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
+// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
 // SPDX-FileCopyrightText: 2021 Jorrit Rouwe
 // SPDX-License-Identifier: MIT
 
@@ -260,7 +260,8 @@ void WheeledVehicleController::PreCollide(float inDeltaTime, PhysicsSystem &inPh
 		WheelWV *w = static_cast<WheelWV *>(w_base);
 
 		// Set steering angle
-		w->SetSteerAngle(-mRightInput * w->GetSettings()->mMaxSteerAngle);
+		if (!w->mPhysical || w->mPhysical->IsDriven())
+			w->SetSteerAngle(-mRightInput * w->GetSettings()->mMaxSteerAngle);
 	}
 }
 
@@ -288,7 +289,7 @@ void WheeledVehicleController::PostCollide(float inDeltaTime, PhysicsSystem &inP
 		for (uint wheel_index = 0, num_wheels = (uint)wheels.size(); wheel_index < num_wheels; ++wheel_index)
 		{
 			WheelWV *w = static_cast<WheelWV *>(wheels[wheel_index]);
-			if (!w->mPhysical || w->mPhysical->mDetached) continue;
+			if (!w->mPhysical || !w->mPhysical->IsDriven()) continue;
 
 			// Zero throttle releases the drive row; only the brake inputs can hold a stopped wheel.
 			float target_omega = -mForwardInput * (mEngine.mMaxRPM / VehicleEngine::cAngularVelocityToRPM);

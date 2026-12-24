@@ -185,6 +185,10 @@ public:
 	virtual bool					Collide(PhysicsSystem &inPhysicsSystem, const VehicleConstraint &inVehicleConstraint, uint inWheelIndex, RVec3Arg inOrigin, Vec3Arg inDirection, const BodyID &inVehicleBodyID, Body *&outBody, SubShapeID &outSubShapeID, RVec3 &outContactPosition, Vec3 &outContactNormal, float &outSuspensionLength) const override;
 	virtual void					PredictContactProperties(PhysicsSystem &inPhysicsSystem, const VehicleConstraint &inVehicleConstraint, uint inWheelIndex, RVec3Arg inOrigin, Vec3Arg inDirection, const BodyID &inVehicleBodyID, Body *&ioBody, SubShapeID &ioSubShapeID, RVec3 &ioContactPosition, Vec3 &ioContactNormal, float &ioSuspensionLength) const override;
 
+	/// Direct tread contact query without a VehicleConstraint; used by WheelSuspension.
+	/// inGroup is the shared vehicle collision group (filters out the anchor and sibling wheels).
+	bool							CollidePhysicalWheel(PhysicsSystem &inPhysicsSystem, const Body &inWheelBody, const CollisionGroup &inGroup, uint inWheelIndex, float inWidth, float inMaxSuspensionLength, RVec3Arg inOrigin, Vec3Arg inDirection, Body *&outBody, SubShapeID &outSubShapeID, RVec3 &outContactPosition, Vec3 &outContactNormal, float &outSuspensionLength, float &outTreadGap) const;
+
 private:
 	float							mConvexRadiusFraction;
 	Array<uint8>					mWheelShapes;

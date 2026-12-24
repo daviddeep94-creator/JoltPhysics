@@ -417,6 +417,8 @@ set(JOLT_PHYSICS_SRC_FILES
 	${JOLT_PHYSICS_ROOT}/Physics/Vehicle/Wheel.cpp
 	${JOLT_PHYSICS_ROOT}/Physics/Vehicle/PhysicalWheel.cpp
 	${JOLT_PHYSICS_ROOT}/Physics/Vehicle/PhysicalWheel.h
+	${JOLT_PHYSICS_ROOT}/Physics/Vehicle/WheelSuspension.cpp
+	${JOLT_PHYSICS_ROOT}/Physics/Vehicle/WheelSuspension.h
 	${JOLT_PHYSICS_ROOT}/Physics/Vehicle/Wheel.h
 	${JOLT_PHYSICS_ROOT}/Physics/Vehicle/WheeledVehicleController.cpp
 	${JOLT_PHYSICS_ROOT}/Physics/Vehicle/WheeledVehicleController.h
