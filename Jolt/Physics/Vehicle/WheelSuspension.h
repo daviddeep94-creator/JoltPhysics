@@ -61,6 +61,9 @@ public:
 
 	bool IsDriven() const { return mDriven && !mDetached; }
 	float GetSupportImpulse() const;
+	/// Magnitude of the last solved guide and travel-stop impulses (N s).
+	float GetStructuralImpulse() const;
+	void SetBreakImpulse(float inThreshold) { mBreakImpulse = inThreshold > 0.0f? inThreshold : FLT_MAX; }
 	void					OnStep(const PhysicsStepListenerContext &inContext);
 
 private:
@@ -72,6 +75,7 @@ private:
 	Vec3					mAnchorLocal;
 	Vec3					mDirectionLocal;
 	float					mRestLength, mMinLength, mMaxLength;
+	float mBreakImpulse;
 	Body *					mVehicleBody;									///< Body of the driving VehicleConstraint
 	bool					mDriven;										///< True only while the anchor is still the vehicle body
 	uint					mWheelIndex;

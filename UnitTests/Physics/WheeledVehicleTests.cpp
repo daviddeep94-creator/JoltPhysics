@@ -564,6 +564,83 @@ TEST_SUITE("WheeledVehicleTests")
 		DestroyPhysicalVehicle(c, *v);
 	}
 
+	TEST_CASE("PhysicalWheelGuideBreakImpulse")
+	{
+		for (Vec3 axis : { Vec3::sAxisX(), Vec3::sAxisZ(), Vec3(1, 0, 1).Normalized() })
+		{
+			PhysicsTestContext c;
+			c.ZeroGravity();
+			VehicleSettings settings;
+			settings.mPhysical = 0;
+			settings.mFrontLeftBreakImpulse = 2500.0f;
+			Ref<VehicleConstraint> v = AddVehicle(c, settings);
+			WheelPW &w = *v->GetWheel(FL_WHEEL)->mPhysical;
+			// A free-air impulse loads only the guide rows, not the road probe.
+			w.mBody->AddImpulse(axis * 3000.0f);
+			c.SimulateSingleStep();
+			CHECK_FALSE(w.HasContact());
+			CHECK(w.mSuspension->GetStructuralImpulse() > 2500.0f);
+			c.SimulateSingleStep();
+			CHECK(w.mDetached);
+			CHECK_FALSE(v->GetWheel(FR_WHEEL)->mPhysical->mDetached);
+			DestroyPhysicalVehicle(c, *v);
+		}
+	}
+
+	TEST_CASE("PhysicalWheelSpringTravelDoesNotBreak")
+	{
+		PhysicsTestContext c;
+		c.ZeroGravity();
+		VehicleSettings settings;
+		settings.mPhysical = 0;
+		settings.mSuspensionMaxLength = 0.8f;
+		settings.mFrontLeftBreakImpulse = 500.0f;
+		Ref<VehicleConstraint> v = AddVehicle(c, settings);
+		WheelPW &w = *v->GetWheel(FL_WHEEL)->mPhysical;
+		// Symmetric compression avoids introducing pitch/roll and guide forces.
+		for (Wheel *wheel : v->GetWheels())
+			wheel->mPhysical->mBody->SetLinearVelocity(Vec3(0, 5, 0));
+		c.SimulateSingleStep();
+		CHECK(w.GetSuspensionLength() > settings.mSuspensionMinLength);
+		CHECK(w.GetSuspensionLength() < settings.mSuspensionMaxLength);
+		CHECK(abs(w.Wheel::GetSuspensionLambda()) > 1.0f);
+		CHECK(w.mSuspension->GetStructuralImpulse() < 1.0f);
+		w.mSuspension->SetBreakImpulse(1.0f);
+		c.SimulateSingleStep();
+		CHECK_FALSE(w.mDetached);
+		w.mSuspension->SetBreakImpulse(0.0f);
+		w.mBody->AddImpulse(Vec3(1000, 0, 0));
+		c.SimulateSingleStep();
+		CHECK(w.mSuspension->GetStructuralImpulse() > 500.0f);
+		c.SimulateSingleStep();
+		CHECK_FALSE(w.mDetached);
+		DestroyPhysicalVehicle(c, *v);
+	}
+
+	TEST_CASE("PhysicalWheelTravelStopsBreak")
+	{
+		for (float direction : { -1.0f, 1.0f })
+		{
+			PhysicsTestContext c;
+			c.ZeroGravity();
+			VehicleSettings settings;
+			settings.mPhysical = 0;
+			Ref<VehicleConstraint> v = AddVehicle(c, settings);
+			WheelPW &w = *v->GetWheel(FL_WHEEL)->mPhysical;
+			w.mSuspension->SetBreakImpulse(500.0f);
+			// Place the wheel just beyond the selected stop and load it outwards.
+			float length = direction > 0? settings.mSuspensionMinLength - 0.001f : settings.mSuspensionMaxLength + 0.001f;
+			RVec3 origin = v->GetVehicleBody()->GetWorldTransform() * w.GetSettings()->mPosition;
+			c.GetBodyInterface().SetPosition(w.mBody->GetID(), origin - length * Vec3::sAxisY(), EActivation::Activate);
+			w.mBody->AddImpulse(Vec3(0, direction * 1000, 0));
+			c.SimulateSingleStep();
+			CHECK(w.mSuspension->GetStructuralImpulse() > 500.0f);
+			c.SimulateSingleStep();
+			CHECK(w.mDetached);
+			DestroyPhysicalVehicle(c, *v);
+		}
+	}
+
 	TEST_CASE("PhysicalWheelBreakImpulse")
 	{
 		PhysicsTestContext c;

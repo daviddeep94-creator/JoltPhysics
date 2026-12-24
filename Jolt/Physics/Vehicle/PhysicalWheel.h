@@ -15,7 +15,7 @@ public:
     float mMass = 20.0f;
     float mVoxelSize = 0.05f;
     uint mGeometry = 0; // 0 cylinder, 1 sphere
-    float mBreakImpulse = FLT_MAX; // 断轴阈值（N·s）：悬挂支撑冲量超此值轮胎脱离，FLT_MAX = 永不脱离
+    float mBreakImpulse = FLT_MAX; // 断轴阈值（N·s）：导向与硬限位的合冲量，不含弹簧和阻尼
     float mNormalOuterRadiusExtra = 0.0f; // Elastic travel outside the hard core (m).
     float mTreadStiffness = 500000.0f; // N/m^3
     float mTreadDamping = 5000.0f; // N s/m^3

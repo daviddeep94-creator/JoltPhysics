@@ -33,6 +33,7 @@ WheelSuspension::WheelSuspension(Body &inAnchor, Body &inWheel, Body &inVehicleB
 {
 	JPH_ASSERT(inPW.mBody == &inWheel);
 	JPH_ASSERT(!mPW.mSuspension);
+	SetBreakImpulse(static_cast<const WheelSettingsPW &>(*mPW.GetSettings()).mBreakImpulse);
 	mPW.mSuspension = this;
 	if (!mDriven)
 		Rebind(inAnchor, inAnchorLocal);
@@ -161,6 +162,7 @@ void WheelSuspension::SaveState(StateRecorder &inStream) const
 	mPW.mSuspensionMaxUpPart.SaveState(inStream);
 	inStream.Write(mDetached);
 	inStream.Write(mDriven);
+	inStream.Write(mBreakImpulse);
 }
 
 void WheelSuspension::RestoreState(StateRecorder &inStream)
@@ -171,6 +173,7 @@ void WheelSuspension::RestoreState(StateRecorder &inStream)
 	mPW.mSuspensionMaxUpPart.RestoreState(inStream);
 	inStream.Read(mDetached);
 	inStream.Read(mDriven);
+	inStream.Read(mBreakImpulse);
 }
 
 float WheelSuspension::GetSupportImpulse() const
@@ -179,12 +182,22 @@ float WheelSuspension::GetSupportImpulse() const
 	return max(0.0f, mPW.mWeightImpulse - (mPW.Wheel::GetSuspensionLambda() + mExtra[2].GetTotalLambda()) * mAxis[2].Dot(mPW.mContactNormal));
 }
 
+float WheelSuspension::GetStructuralImpulse() const
+{
+	if (mDetached) return 0.0f;
+	// The two guides and suspension axis are orthogonal. Both stops share
+	// that last axis and have opposite signs. Spring travel is not a stop.
+	float stop = mPW.mSuspensionMaxUpPart.GetTotalLambda() + mExtra[2].GetTotalLambda();
+	return sqrtf(Square(mExtra[0].GetTotalLambda()) + Square(mExtra[1].GetTotalLambda()) + Square(stop));
+}
+
 void WheelSuspension::SetupVelocityConstraint(float inDeltaTime)
 {
 	if (mDetached) return;
 	const auto &s = static_cast<const WheelSettingsPW &>(*mPW.GetSettings());
 
-	if (GetSupportImpulse() > s.mBreakImpulse)
+	// Read the converged impulse once, before rebuilding or warm-starting the rows.
+	if (mBreakImpulse < FLT_MAX && GetStructuralImpulse() > mBreakImpulse)
 	{
 		Detach();
 		return;
