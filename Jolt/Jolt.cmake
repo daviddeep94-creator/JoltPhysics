@@ -338,6 +338,10 @@ set(JOLT_PHYSICS_SRC_FILES
 	${JOLT_PHYSICS_ROOT}/Physics/Constraints/HingeConstraint.h
 	${JOLT_PHYSICS_ROOT}/Physics/Constraints/MotorSettings.cpp
 	${JOLT_PHYSICS_ROOT}/Physics/Constraints/MotorSettings.h
+	${JOLT_PHYSICS_ROOT}/Physics/Constraints/MuscleDriveMath.h
+	${JOLT_PHYSICS_ROOT}/Physics/Constraints/MuscleArticulation.h
+	${JOLT_PHYSICS_ROOT}/Physics/Constraints/MuscleTreeConstraint.h
+	${JOLT_PHYSICS_ROOT}/Physics/Constraints/MuscleTreeConstraint.cpp
 	${JOLT_PHYSICS_ROOT}/Physics/Constraints/PathConstraint.cpp
 	${JOLT_PHYSICS_ROOT}/Physics/Constraints/PathConstraint.h
 	${JOLT_PHYSICS_ROOT}/Physics/Constraints/PathConstraintPath.cpp

@@ -39,9 +39,12 @@ option(INTERPROCEDURAL_OPTIMIZATION "Enable interprocedural optimizations" ON)
 # Note that this currently only works using MSVC. Clang turns Float2 into a SIMD vector sometimes causing floating point exceptions (the option is ignored).
 option(FLOATING_POINT_EXCEPTIONS_ENABLED "Enable floating point exceptions" ON)
 
-# When turning this on, the library will be compiled with C++ exceptions enabled.
-# This adds some overhead and Jolt doesn't use exceptions so by default it is off.
-option(CPP_EXCEPTIONS_ENABLED "Enable C++ exceptions" OFF)
+# This fork's MuscleTreeConstraint uses exceptions for validated input handling.
+# Keep unwind support throughout physics worker frames; do not silently disable it.
+option(CPP_EXCEPTIONS_ENABLED "Enable C++ exceptions (required by muscle constraints)" ON)
+if (NOT CPP_EXCEPTIONS_ENABLED)
+    message(FATAL_ERROR "MuscleTreeConstraint requires CPP_EXCEPTIONS_ENABLED=ON in this fork")
+endif()
 
 # When turning this on, the library will be compiled with C++ RTTI enabled.
 # This adds some overhead and Jolt doesn't use RTTI so by default it is off.

@@ -1822,7 +1822,7 @@ void ContactConstraintManager::StoreAppliedImpulses(const uint32 *inConstraintId
 			wcp.mContactPoint->mFrictionLambda[1] = wcp.mFrictionConstraint2.GetTotalLambda();
 		}
 
-		static const bool s_tread_diag = []() { char *v = nullptr; size_t len = 0; _dupenv_s(&v, &len, "JPH_TREAD_DIAG"); bool r = v != nullptr; free(v); return r; }();
+		static const bool s_tread_diag = std::getenv("JPH_TREAD_DIAG") != nullptr;
 		if (s_tread_diag)
 		{
 			bool has_wheel = constraint.mBody1->GetShape()->GetSubType() == EShapeSubType::UserConvex1 || constraint.mBody2->GetShape()->GetSubType() == EShapeSubType::UserConvex1;
