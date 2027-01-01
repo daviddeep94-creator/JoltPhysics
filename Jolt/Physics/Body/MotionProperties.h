@@ -220,6 +220,19 @@ public:
 	inline void				SubAngularVelocityStep(Vec3Arg inAngularVelocityChange)			{ JPH_DET_LOG("SubAngularVelocityStep: " << inAngularVelocityChange); JPH_ASSERT(BodyAccess::sCheckRights(BodyAccess::sVelocityAccess(), BodyAccess::EAccess::ReadWrite)); mAngularVelocity -= inAngularVelocityChange; JPH_ASSERT(!mAngularVelocity.IsNaN()); }
 	///@}
 
+    // Transient Update ownership: articulation supplies gravity, application
+    // loads, bias, drag and final caps; native integration must skip them.
+    bool                    HasArticulatedVelocityOwner() const { return mArticulatedVelocityOwner; }
+    void                    SetArticulatedVelocityOwner(bool value) { mArticulatedVelocityOwner=value; }
+    // Non-owning, Update-local references into the tree's stable before buffer.
+    // A published pose is independent of velocity ownership (late joins have none).
+    bool                    HasArticulatedPose() const { return mArticulatedStartPosition!=nullptr; }
+    RVec3                   GetArticulatedStartPosition() const { JPH_ASSERT(HasArticulatedPose()); return *mArticulatedStartPosition; }
+    Quat                    GetArticulatedStartRotation() const { JPH_ASSERT(HasArticulatedPose()); return *mArticulatedStartRotation; }
+    void                    SetArticulatedPose(const RVec3 *position,const Quat *rotation)
+    { mArticulatedStartPosition=position; mArticulatedStartRotation=rotation; }
+    void                    ClearArticulatedPose() { SetArticulatedPose(nullptr,nullptr); }
+
 	/// Apply the gyroscopic force (aka Dzhanibekov effect, see https://en.wikipedia.org/wiki/Tennis_racket_theorem)
 	inline void				ApplyGyroscopicForceInternal(QuatArg inBodyRotation, float inDeltaTime);
 
@@ -280,6 +293,7 @@ private:
 
 	// 1 byte aligned
 	EMotionQuality			mMotionQuality;													///< Motion quality, or how well it detects collisions when it has a high velocity
+    bool                    mArticulatedVelocityOwner = false;
 	bool					mAllowSleeping;													///< If this body can go to sleep
 	EAllowedDOFs			mAllowedDOFs = EAllowedDOFs::All;								///< Allowed degrees of freedom for this body
 	uint8					mNumVelocityStepsOverride = 0;									///< Used only when this body is dynamic and colliding. Override for the number of solver velocity iterations to run, 0 means use the default in PhysicsSettings::mNumVelocitySteps. The number of iterations to use is the max of all contacts and constraints in the island.
@@ -292,6 +306,10 @@ private:
 #endif // JPH_DOUBLE_PRECISION
 	Sphere					mSleepTestSpheres[3];											///< Measure motion for 3 points on the body to see if it is resting: COM, COM + largest bounding box axis, COM + second largest bounding box axis
 	float					mSleepTestTimer;												///< How long this body has been within the movement tolerance
+
+    // Update-local references; the owning tree clears these after all jobs join.
+    const RVec3 *           mArticulatedStartPosition = nullptr;
+    const Quat *            mArticulatedStartRotation = nullptr;
 
 #ifdef JPH_ENABLE_ASSERTS
 	EBodyType				mCachedBodyType;												///< Copied from Body::mBodyType and cached for asserting purposes

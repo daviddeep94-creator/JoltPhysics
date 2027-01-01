@@ -37,6 +37,58 @@ inline float CheckedFloat(double value)
     return result;
 }
 
+// Authored one-sided spring, independent of bounded muscle gains and budgets.
+// Direction is already sign-normalized by the effector publisher.
+struct SoftLimit
+{
+    float stiffness=0, damping=0, angle=0, dir=0;
+    bool velocityScaled=false, enabled=false;
+    void Validate() const
+    {
+        for (float v : {stiffness,damping,angle,dir}) RequireFinite(v);
+        if (dir!=-1.f && dir!=0.f && dir!=1.f)
+            throw std::invalid_argument("Soft limit direction must be -1, 0 or 1");
+    }
+    float Acceleration(float at,float speed) const
+    {
+        const float error=at-angle;
+        if (!enabled || error*dir<=0.f) return 0.f;
+        const float scale=velocityScaled ? 1.f+std::max(speed*dir,0.f):1.f;
+        return -(stiffness*error+2.f*damping*std::sqrt(std::max(stiffness,0.f))*speed)*scale;
+    }
+};
+
+// Reference soft limits promote FLOAT articulation columns to double before
+// inverse/multiply. No ranked solve, pivot tolerance or bounded torque clamp.
+inline Vector SolveSoftLimitResponse(const Response &columns,const Vector &acceleration)
+{
+    using DVector=std::array<double,3>;
+    const auto cross=[](const DVector &a,const DVector &b) -> DVector {
+        return {a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};
+    };
+    const auto dot=[](const DVector &a,const DVector &b) {
+        return (a[0]*b[0]+a[1]*b[1])+a[2]*b[2];
+    };
+    DVector c[3];
+    for (int k=0;k<3;++k)
+        for (int r=0;r<3;++r) c[k][r]=columns[k][r];
+    const DVector a=cross(c[1],c[2]),b=cross(c[2],c[0]),d=cross(c[0],c[1]);
+    const double determinant=dot(c[0],a);
+    if (determinant==0.0 || !std::isfinite(determinant))
+        throw std::runtime_error("Singular soft limit response");
+    const double inv=1.0/determinant;
+    const DVector rows[3]={a,b,d};
+    Vector result;
+    for (int k=0;k<3;++k)
+    {
+        const double value=((rows[k][0]*inv)*acceleration[0]+(rows[k][1]*inv)*acceleration[1])
+            +(rows[k][2]*inv)*acceleration[2];
+        result[k]=static_cast<float>(value);
+        RequireFinite(result[k]);
+    }
+    return result;
+}
+
 // Coefficients correspond to reference slots 65 and 35; callers supply them.
 inline float CouplingBlend(float strength, float damping, float muscleStiffness,
     float dt, float dampingWeight, float minimumRate)

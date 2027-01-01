@@ -48,6 +48,11 @@ class AxisConstraintPart
 		// Apply impulse if delta is not zero
 		if (inLambda != 0.0f)
 		{
+            if (mVelocityResponse)
+            {
+                mVelocityResponse->Apply(inLambda);
+                return true;
+            }
 			// Calculate velocity change due to constraint
 			//
 			// Impulse:
@@ -222,6 +227,23 @@ class AxisConstraintPart
 	}
 
 public:
+    // Optional articulation response for a native contact row. Lambda limits,
+    // friction projection and restitution stay in the native Jolt solver.
+    class VelocityResponse
+    {
+    public:
+        virtual ~VelocityResponse() = default;
+        virtual float GetInverseEffectiveMass() const = 0;
+        virtual void Apply(float deltaLambda) const = 0;
+        virtual bool ApplyPosition(float deltaLambda) const = 0;
+        virtual float GetPositionError() const { return 0; }
+    };
+    // Non-owning: the contact manager owns responses until workers finish.
+    void SetVelocityResponse(const VelocityResponse *response)
+    {
+        mVelocityResponse=response;
+    }
+
 	/// Templated form of CalculateConstraintProperties with the motion types baked in
 	template <EMotionType Type1, EMotionType Type2>
 	JPH_INLINE void				TemplatedCalculateConstraintProperties(float inInvMass1, Mat44Arg inInvI1, Vec3Arg inR1PlusU, float inInvMass2, Mat44Arg inInvI2, Vec3Arg inR2, Vec3Arg inWorldSpaceAxis, float inBias = 0.0f)
@@ -341,6 +363,7 @@ public:
 	/// Deactivate this constraint
 	inline void					Deactivate()
 	{
+        mVelocityResponse=nullptr;
 		mEffectiveMass = 0.0f;
 		mTotalLambda = 0.0f;
 	}
@@ -413,7 +436,13 @@ public:
 		// Lagrange multiplier is:
 		//
 		// lambda = -K^-1 (J v + b)
-		float lambda = mEffectiveMass * (jv - mSpringPart.GetBias(mTotalLambda));
+        float effective_mass=mEffectiveMass;
+        if (mVelocityResponse)
+        {
+            const float denominator=mVelocityResponse->GetInverseEffectiveMass()+mSpringPart.GetSoftness();
+            effective_mass=denominator>0 ? 1.0f/denominator:0.0f;
+        }
+		float lambda = effective_mass * (jv - mSpringPart.GetBias(mTotalLambda));
 
 		// Return the total accumulated lambda
 		return mTotalLambda + lambda;
@@ -551,17 +580,25 @@ public:
 	/// @param inWorldSpaceAxis Axis along which the constraint acts (normalized)
 	/// @param inC Value of the constraint equation (C)
 	/// @param inBaumgarte Baumgarte constant (fraction of the error to correct)
-	inline bool					SolvePositionConstraint(Body &ioBody1, Body &ioBody2, Vec3Arg inWorldSpaceAxis, float inC, float inBaumgarte) const
+	inline bool					SolvePositionConstraint(Body &ioBody1, Body &ioBody2, Vec3Arg inWorldSpaceAxis, float inC, float inBaumgarte, float inMinLambda = -FLT_MAX) const
 	{
 		// Only apply position constraint when the constraint is hard, otherwise the velocity bias will fix the constraint
-		if (inC != 0.0f && !mSpringPart.IsActive())
+		if ((inC != 0.0f || mVelocityResponse != nullptr) && !mSpringPart.IsActive())
 		{
 			// Calculate lagrange multiplier (lambda) for Baumgarte stabilization:
 			//
 			// lambda = -K^-1 * beta / dt * C
 			//
 			// We should divide by inDeltaTime, but we should multiply by inDeltaTime in the Euler step below so they're cancelled out
-			float lambda = -mEffectiveMass * inBaumgarte * inC;
+            if (mVelocityResponse)
+            {
+                const float inverse_mass=mVelocityResponse->GetInverseEffectiveMass();
+                if (!(inverse_mass>0)) return false;
+                const float lambda = max(inMinLambda, -inBaumgarte*(inC+mVelocityResponse->GetPositionError())/inverse_mass);
+                if (lambda == 0.0f) return false;
+                return mVelocityResponse->ApplyPosition(lambda);
+            }
+			float lambda = max(inMinLambda, -mEffectiveMass * inBaumgarte * inC);
 
 			// Directly integrate velocity change for one time step
 			//
@@ -602,17 +639,25 @@ public:
 	/// @param inWorldSpaceAxis Axis along which the constraint acts (normalized)
 	/// @param inC Value of the constraint equation (C)
 	/// @param inBaumgarte Baumgarte constant (fraction of the error to correct)
-	inline bool					SolvePositionConstraintWithMassOverride(Body &ioBody1, float inInvMass1, Body &ioBody2, float inInvMass2, Vec3Arg inWorldSpaceAxis, float inC, float inBaumgarte) const
+	inline bool					SolvePositionConstraintWithMassOverride(Body &ioBody1, float inInvMass1, Body &ioBody2, float inInvMass2, Vec3Arg inWorldSpaceAxis, float inC, float inBaumgarte, float inMinLambda = -FLT_MAX) const
 	{
 		// Only apply position constraint when the constraint is hard, otherwise the velocity bias will fix the constraint
-		if (inC != 0.0f && !mSpringPart.IsActive())
+		if ((inC != 0.0f || mVelocityResponse != nullptr) && !mSpringPart.IsActive())
 		{
 			// Calculate lagrange multiplier (lambda) for Baumgarte stabilization:
 			//
 			// lambda = -K^-1 * beta / dt * C
 			//
 			// We should divide by inDeltaTime, but we should multiply by inDeltaTime in the Euler step below so they're cancelled out
-			float lambda = -mEffectiveMass * inBaumgarte * inC;
+            if (mVelocityResponse)
+            {
+                const float inverse_mass=mVelocityResponse->GetInverseEffectiveMass();
+                if (!(inverse_mass>0)) return false;
+                const float lambda = max(inMinLambda, -inBaumgarte*(inC+mVelocityResponse->GetPositionError())/inverse_mass);
+                if (lambda == 0.0f) return false;
+                return mVelocityResponse->ApplyPosition(lambda);
+            }
+			float lambda = max(inMinLambda, -mEffectiveMass * inBaumgarte * inC);
 
 			// Directly integrate velocity change for one time step
 			//
@@ -645,7 +690,12 @@ public:
 		return false;
 	}
 
-	inline float GetAxisMass() const { return mEffectiveMass; }
+    inline float GetAxisMass() const
+    {
+        if (!mVelocityResponse) return mEffectiveMass;
+        const float denominator=mVelocityResponse->GetInverseEffectiveMass()+mSpringPart.GetSoftness();
+        return denominator>0 ? 1.0f/denominator:0.0f;
+    }
 
 	// Soften a newly initialized constraint once.
 	inline void SetVelocitySoftness(float gamma)
@@ -659,6 +709,16 @@ public:
 	{
 		mTotalLambda = inLambda;
 	}
+
+    // Refresh restitution after late articulation activation without changing
+    // Jacobians, effective mass, softness or the cached impulse.
+    void SetVelocityBias(float bias) { mSpringPart.SetBias(bias); }
+
+    // Read the exact Jacobian used by the native contact row.
+    Vec3 GetAngularJacobian1() const { return Vec3::sLoadFloat3Unsafe(mR1PlusUxAxis); }
+    Vec3 GetAngularJacobian2() const { return Vec3::sLoadFloat3Unsafe(mR2xAxis); }
+    Vec3 GetAngularResponse1() const { return Vec3::sLoadFloat3Unsafe(mInvI1_R1PlusUxAxis); }
+    Vec3 GetAngularResponse2() const { return Vec3::sLoadFloat3Unsafe(mInvI2_R2xAxis); }
 
 	/// Return lagrange multiplier
 	inline float				GetTotalLambda() const
@@ -679,6 +739,7 @@ public:
 	}
 
 private:
+    const VelocityResponse *mVelocityResponse=nullptr;
 	Float3						mR1PlusUxAxis;
 	Float3						mR2xAxis;
 	Float3						mInvI1_R1PlusUxAxis;

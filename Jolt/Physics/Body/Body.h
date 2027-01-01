@@ -358,6 +358,10 @@ public:
 	/// Updates world space bounding box (should only be called by the PhysicsSystem)
 	void					CalculateWorldSpaceBoundsInternal();
 
+	/// Temporary linear-sweep candidate bounds, published only between integration and CCD resolve.
+	/// PhysicsSystem must restore actual bounds before position solving.
+	void					CalculateSweptBoundsInternal(RMat44Arg inStartTransform, Vec3Arg inDeltaPosition);
+
 	/// Function to update body's position (should only be called by the BodyInterface since it also requires updating the broadphase)
 	void					SetPositionAndRotationInternal(RVec3Arg inPosition, QuatArg inRotation, bool inResetSleepTimer = true);
 

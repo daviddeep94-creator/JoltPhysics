@@ -45,9 +45,18 @@ public:
 
 	/// Get total number of constraints
 	inline uint32			GetNumConstraints() const					{ return uint32(mConstraints.size()); }
+    // Exclusive outside Update. Changes even if a removed constraint is re-added.
+    uint64                  GetTopologyRevision() const { return mTopologyRevision; }
 
 	/// Determine the active constraints of a subset of the constraints
 	void					GetActiveConstraints(uint32 inStartConstraintIdx, uint32 inEndConstraintIdx, Constraint **outActiveConstraints, uint32 &outNumActiveConstraints) const;
+
+    // Called under the Update-wide constraint lock, after collision workers
+    // finish and before island finalization. Capacity is total constraints.
+    // membership has one byte per constraint and persists across suffix drains;
+    // initialize it from the active prefix only on the first call.
+    uint32                  AppendLateIslandConstraints(Constraint **active,uint32 count,
+        IslandBuilder &builder,BodyManager &bodies,uint8 *membership,bool initialize) const;
 
 	/// Link bodies to form islands
 	static void				sBuildIslands(Constraint **inActiveConstraints, uint32 inNumActiveConstraints, IslandBuilder &ioBuilder, BodyManager &inBodyManager);
@@ -94,6 +103,7 @@ private:
 	PhysicsLockContext		mLockContext;
 #endif // JPH_ENABLE_ASSERTS
 	Constraints				mConstraints;
+    uint64                  mTopologyRevision=0;
 	mutable Mutex			mConstraintsMutex;
 };
 

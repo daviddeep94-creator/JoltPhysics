@@ -327,6 +327,7 @@ bool BodyManager::AddBody(Body *ioBody)
 		mOccupiedWords[idx >> 5] |= uint32(1) << (idx & 31);
 		mOccupiedGroups[idx >> 10] |= uint32(1) << ((idx >> 5) & 31);
 		mNumBodies++;
+        ++mTopologyRevision;
 	}
 
 	// Get next sequence number and assign the ID
@@ -411,6 +412,7 @@ bool BodyManager::AddBodyWithCustomID(Body *ioBody, const BodyID &inBodyID)
 		mOccupiedWords[idx >> 5] |= uint32(1) << (idx & 31);
 		mOccupiedGroups[idx >> 10] |= uint32(1) << ((idx >> 5) & 31);
 		mNumBodies++;
+        ++mTopologyRevision;
 	}
 
 	// Assign the ID
@@ -468,6 +470,7 @@ void BodyManager::RemoveBodies(const BodyID *inBodyIDs, int inNumber, Body **out
 	// Update cached number of bodies
 	JPH_ASSERT(mNumBodies >= (uint)inNumber);
 	mNumBodies -= inNumber;
+    ++mTopologyRevision;
 
 	for (const BodyID *b = inBodyIDs, *b_end = inBodyIDs + inNumber; b < b_end; b++)
 	{
@@ -501,6 +504,7 @@ void BodyManager::DestroyBodies(const BodyID *inBodyIDs, int inNumber)
 	// Update cached number of bodies
 	JPH_ASSERT(mNumBodies >= (uint)inNumber);
 	mNumBodies -= inNumber;
+    ++mTopologyRevision;
 
 	for (const BodyID *b = inBodyIDs, *b_end = inBodyIDs + inNumber; b < b_end; b++)
 	{

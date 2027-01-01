@@ -155,6 +155,10 @@ public:
 	/// Test if a constraint is enabled.
 	bool						GetEnabled() const							{ return mEnabled; }
 
+	/// Membership query at an exclusive lifecycle boundary (not during Update).
+	/// Does not identify the owning world and is not a synchronization primitive.
+	bool                        IsInConstraintManager() const { return mConstraintIndex != cInvalidConstraintIndex; }
+
 	/// Access to the user data, can be used for anything by the application
 	uint64						GetUserData() const							{ return mUserData; }
 	void						SetUserData(uint64 inUserData)				{ mUserData = inUserData; }
@@ -175,6 +179,22 @@ public:
 	///@{
 	virtual bool				IsActive() const							{ return mEnabled; }
 	virtual void				SetupVelocityConstraint(float inDeltaTime) = 0;
+    // Initial collision-free boundary only. Never called for late joins: existing
+    // contacts already refer to their geometry. Called before broadphase prepare.
+    virtual void                PreparePreContact(class BroadPhase &) { }
+    // Island-owned boundary after gravity and before ANY constraint warm start.
+    // Default constraints need no work; articulations install their free motion.
+    virtual void                PrepareVelocitySolve() { }
+    // Prepared sleeping articulations may join after collision activation.
+    virtual bool                NeedsLateIslandJoin() const { return false; }
+    // Complete-island velocity finalization, before integration reads velocities.
+    virtual void                FinishVelocitySolve() { }
+    // Geometry-only boundaries around the native position iterations.
+    virtual void                PreparePositionSolve() { }
+    virtual void                FinishPositionSolve() { }
+    // Island sleep verdict is final (deactivation may be buffered). Called
+    // before broadphase publishes the final bounds; no contact row reads follow.
+    virtual void                FinishSleepAndMoveEarly(bool inAsleep) { (void)inAsleep; }
 	virtual void				WarmStartVelocityConstraint(float inWarmStartImpulseRatio) = 0;
 	virtual bool				SolveVelocityConstraint(float inDeltaTime) = 0;
 	virtual bool				SolvePositionConstraint(float inDeltaTime, float inBaumgarte) = 0;

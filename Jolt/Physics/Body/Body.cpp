@@ -99,6 +99,14 @@ void Body::CalculateWorldSpaceBoundsInternal()
 	mBounds = mShape->GetWorldSpaceBounds(GetCenterOfMassTransform(), Vec3::sOne());
 }
 
+void Body::CalculateSweptBoundsInternal(RMat44Arg inStartTransform, Vec3Arg inDeltaPosition)
+{
+	JPH_ASSERT(BodyAccess::sCheckRights(BodyAccess::sPositionAccess(), BodyAccess::EAccess::ReadWrite));
+	mBounds = mShape->GetWorldSpaceBounds(inStartTransform, Vec3::sOne());
+	mBounds.mMin += Vec3::sMin(inDeltaPosition, Vec3::sZero());
+	mBounds.mMax += Vec3::sMax(inDeltaPosition, Vec3::sZero());
+}
+
 void Body::SetPositionAndRotationInternal(RVec3Arg inPosition, QuatArg inRotation, bool inResetSleepTimer)
 {
 	JPH_ASSERT(BodyAccess::sCheckRights(BodyAccess::sPositionAccess(), BodyAccess::EAccess::ReadWrite));

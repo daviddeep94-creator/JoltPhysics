@@ -11,6 +11,7 @@
 #include <Jolt/Physics/PhysicsLock.h>
 #include <Jolt/Core/Profiler.h>
 #include <Jolt/Core/QuickSort.h>
+#include <algorithm>
 
 JPH_NAMESPACE_BEGIN
 
@@ -19,6 +20,7 @@ void ConstraintManager::Add(Constraint **inConstraints, int inNumber)
 	UniqueLock lock(mConstraintsMutex JPH_IF_ENABLE_ASSERTS(, mLockContext, EPhysicsLockTypes::ConstraintsList));
 
 	mConstraints.reserve(mConstraints.size() + inNumber);
+    if (inNumber>0) ++mTopologyRevision;
 
 	for (Constraint **c = inConstraints, **c_end = inConstraints + inNumber; c < c_end; ++c)
 	{
@@ -36,6 +38,7 @@ void ConstraintManager::Add(Constraint **inConstraints, int inNumber)
 void ConstraintManager::Remove(Constraint **inConstraints, int inNumber)
 {
 	UniqueLock lock(mConstraintsMutex JPH_IF_ENABLE_ASSERTS(, mLockContext, EPhysicsLockTypes::ConstraintsList));
+    if (inNumber>0) ++mTopologyRevision;
 
 	for (Constraint **c = inConstraints, **c_end = inConstraints + inNumber; c < c_end; ++c)
 	{
@@ -87,6 +90,40 @@ void ConstraintManager::GetActiveConstraints(uint32 inStartConstraintIdx, uint32
 	}
 
 	outNumActiveConstraints = num_active_constraints;
+}
+
+uint32 ConstraintManager::AppendLateIslandConstraints(Constraint **active,uint32 count,
+    IslandBuilder &builder,BodyManager &bodies,uint8 *membership,bool initialize) const
+{
+    if (initialize)
+    {
+        std::fill(membership,membership+mConstraints.size(),uint8(0));
+        for (uint32 i=0;i<count;++i) membership[active[i]->mConstraintIndex]=1;
+    }
+    // BuildIslands may wake the other end of an ordinary joint, which can
+    // activate a tree encountered earlier in the list. Compute that closure
+    // before returning to collision discovery; each constraint is appended once.
+    const uint32 first_added=count;
+    bool appended;
+    do
+    {
+        appended=false;
+        for (const auto &entry:mConstraints)
+        {
+            Constraint *constraint=entry.GetPtr();
+            if (membership[constraint->mConstraintIndex]
+                || (!constraint->NeedsLateIslandJoin() && !constraint->IsActive())) continue;
+            constraint->BuildIslands(count,builder,bodies);
+            active[count++]=constraint;
+            membership[constraint->mConstraintIndex]=1;
+            appended=true;
+        }
+    } while (appended);
+    // Install newly activated shared free velocities before collision discovery.
+    // Ordinary setup waits until ALL collision/activation suffixes are drained:
+    // a later suffix can wake a tree attached to an already-active constraint.
+    for (uint32 i=first_added;i<count;++i) active[i]->PrepareVelocitySolve();
+    return count;
 }
 
 void ConstraintManager::sBuildIslands(Constraint **inActiveConstraints, uint32 inNumActiveConstraints, IslandBuilder &ioBuilder, BodyManager &inBodyManager)

@@ -5,6 +5,8 @@
 #include "MuscleDriveMath.h"
 #include <vector>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 
 namespace VxlMuscle
 {
@@ -208,12 +210,17 @@ struct ArticulationDrive
     Vector target;
     float strength,damping,swingBaseBudget,twistBaseBudget,cap;
     bool unlimitedTwist;
+    std::array<float,4> quaternionTarget{0,0,0,1}; // BODY-local relative target, xyzw.
+    Vector quaternionError{}; // Derived world shortest-arc error at Snapshot.
+    std::array<SoftLimit,3> soft{}; // Rigid joint coordinates, not effector coordinates.
 };
 struct ArticulationDriveParameters
 {
     float crossingThreshold,budgetDenominatorFloor,hingeResponseFloor;
     float responseAbsoluteFloor,responseRelativeTolerance,swingSingularFloor;
-    bool useRdr2Lazy; // not yet implemented: explicitly rejected
+    bool useRdr2Lazy; // Sequential rigid-drive feedback, artic.rs::Lazy.
+    uint32_t authoredDriveCount=0; // drive.rigid prefix; zero selects generic quaternion PD.
+    float quaternionResponseFloor=0; // Explicit kv77 input for generic drives.
 };
 struct ArticulationDriveResult
 {
@@ -246,6 +253,65 @@ class MuscleArticulation
             return ArticDetail::ProjectBall(rest?c.ballRest:c.ballChild,c.pivot,x);
         return ArticDetail::ProjectHinge(rest?c.hingeRest:c.hingeChild,c.axis,c.n,x);
     }
+    // Reference artic.rs::Lazy: propagate only the path between consecutive
+    // touched links, instead of solving/scattering the entire tree per muscle.
+    class Lazy
+    {
+        const MuscleArticulation &a;
+        std::vector<Pair> d,pend,seen;
+        std::vector<uint8_t> flag;
+        std::vector<size_t> stack,rank;
+        size_t cur;
+        void Up(size_t c)
+        {
+            if (!(flag[c]&1)) return;
+            const size_t p=a.mJoints[c].parent;
+            const Pair out=a.Project(c,pend[c],true);
+            seen[c]=ArticDetail::Plus(seen[c],out);
+            d[p]=ArticDetail::Plus(d[p],out);
+            pend[p]=ArticDetail::Plus(pend[p],out);
+            pend[c]={}; flag[c]&=uint8_t(~1); flag[p]|=3;
+        }
+        void Down(size_t c)
+        {
+            const size_t p=a.mJoints[c].parent;
+            if (!(flag[p]&2) || (std::memcmp(d[p].angular.data(),seen[c].angular.data(),sizeof(Vector))==0
+                && std::memcmp(d[p].linear.data(),seen[c].linear.data(),sizeof(Vector))==0)) return;
+            d[c]=ArticDetail::Plus(d[c],a.Project(c,ArticDetail::Minus(d[p],seen[c]),false));
+            seen[c]=d[p]; flag[c]|=2;
+        }
+        void Walk(size_t t)
+        {
+            if (cur==a.Size()) return;
+            size_t c=cur; stack.clear();
+            while (c!=t)
+            {
+                if (rank[c]>rank[t]) { Up(c); c=a.mJoints[c].parent; }
+                else { stack.push_back(t); t=a.mJoints[t].parent; }
+            }
+            for (auto it=stack.rbegin();it!=stack.rend();++it) Down(*it);
+            cur=c;
+        }
+    public:
+        explicit Lazy(const MuscleArticulation &tree)
+            :a(tree),d(tree.Size()),pend(tree.Size()),seen(tree.Size()),flag(tree.Size()),rank(tree.Size()),cur(tree.Size())
+        {
+            stack.reserve(a.Size());
+            for (size_t k=0;k<a.mOrder.size();++k) rank[a.mOrder[k]]=k;
+        }
+        void Push(size_t k,const ArticulationWrench &x)
+        {
+            const Pair answer=a.mInverse[k].Answer(x.force,x.torque);
+            Walk(k);
+            d[k]=ArticDetail::Plus(d[k],answer); pend[k]=ArticDetail::Plus(pend[k],answer);
+            flag[k]|=3; cur=k;
+        }
+        Vector Spin(size_t k,const Vector &base)
+        {
+            Walk(k);
+            return Add(base,d[k].angular);
+        }
+    };
 public:
     MuscleArticulation(const std::vector<ArticulationLink> &links,
         const std::vector<ArticulationJoint> &joints, const std::vector<size_t> &order,
@@ -435,6 +501,7 @@ public:
     // Rates are forces and torques about the COMMON origin. Impulses use the
     // same convention. COM-applied force needs torque += position cross force.
     // forceOnly preserves the reference flag: skip bias and ignore impulses.
+    // dt == 0 is the reference Rdr2 pending stage, before muscle evaluation.
     std::vector<ArticulationVelocity> Velocities(size_t root,
         const std::vector<ArticulationVelocity> &velocity,
         const std::vector<ArticulationWrench> &rates,
@@ -442,7 +509,7 @@ public:
     {
         using namespace ArticDetail;
         RequireFinite(dt);
-        if (dt<=0 || root>=Size() || mJoints[root].kind!=ArticulationJoint::Kind::Root ||
+        if (dt<0 || root>=Size() || mJoints[root].kind!=ArticulationJoint::Kind::Root ||
             velocity.size()!=Size() || rates.size()!=Size() || impulses.size()!=Size())
             throw std::invalid_argument("Invalid muscle velocity update inputs");
         for (const auto &v:velocity) { Finite(v.linear); Finite(v.angular); }
@@ -457,7 +524,7 @@ public:
             load[k]={MulAdd(rates[k].force,dt,forceOnly?Vector{}:impulses[k].force),
                 MulAdd(rates[k].torque,dt,forceOnly?Vector{}:impulses[k].torque)};
         }
-        if (!forceOnly)
+        if (!forceOnly && dt>0)
         {
             const auto bias=Bias(local);
             for (size_t k=0;k<Size();++k)
@@ -478,16 +545,51 @@ public:
         }
         return result;
     }
-    ArticulationDriveResult EvaluateDrives(const std::vector<ArticulationDrive> &drives,
-        const std::vector<Vector> &worldSpin, float dt, const ArticulationDriveParameters &p) const
+    // The missing middle()-begin() velocity response, evaluated at the SAME
+    // base pose/velocity as the force-only intermediate. Native contact deltas
+    // remain in the bodies; no contact impulse is removed or integrated twice.
+    std::vector<ArticulationVelocity> DeferredVelocityDelta(size_t root,
+        const std::vector<ArticulationVelocity> &velocity,
+        const std::vector<ArticulationWrench> &impulses, float dt) const
     {
         using namespace ArticDetail;
-        if (p.useRdr2Lazy) throw std::invalid_argument("Rdr2 Lazy muscle path is not implemented");
+        RequireFinite(dt);
+        if (dt<=0 || root>=Size() || mJoints[root].kind!=ArticulationJoint::Kind::Root ||
+            velocity.size()!=Size() || impulses.size()!=Size())
+            throw std::invalid_argument("Invalid deferred muscle velocity inputs");
+        std::vector<ArticulationMotion> local(Size());
+        for (size_t k=0;k<Size();++k)
+        {
+            Finite(velocity[k].linear); Finite(velocity[k].angular);
+            Finite(impulses[k].force); Finite(impulses[k].torque);
+            local[k]={velocity[k].angular,
+                Sub(Sub(velocity[k].linear,velocity[root].linear),Cross(velocity[k].angular,mPosition[k]))};
+        }
+        const auto bias=Bias(local);
+        const auto pending=Solve(impulses);
+        std::vector<ArticulationVelocity> result(Size());
+        for (size_t k=0;k<Size();++k)
+        {
+            const Pair own=mInverse[k].Answer(bias[k].force,bias[k].torque);
+            const Vector w=MulAdd(own.angular,-dt,pending[k].angular);
+            const Vector l=MulAdd(own.linear,-dt,pending[k].originLinear);
+            result[k]={Add(l,Cross(w,mPosition[k])),w};
+            Finite(result[k].linear); Finite(result[k].angular);
+        }
+        return result;
+    }
+    ArticulationDriveResult EvaluateDrives(const std::vector<ArticulationDrive> &drives,
+        const std::vector<Vector> &worldSpin, float dt, const ArticulationDriveParameters &p,
+        const std::vector<ArticulationWrench> *externalRates=nullptr) const
+    {
+        using namespace ArticDetail;
         if (drives.size()!=Size() || worldSpin.size()!=Size())
             throw std::invalid_argument("Muscle drive count mismatch");
         RequireFinite(dt);
         if (dt<=0) throw std::invalid_argument("Muscle timestep must be positive");
         RequireNonNegative(p.crossingThreshold); RequireNonNegative(p.hingeResponseFloor);
+        RequireNonNegative(p.quaternionResponseFloor);
+        if (p.authoredDriveCount>Size()) throw std::invalid_argument("Invalid authored drive prefix");
         RequireNonNegative(p.responseAbsoluteFloor); RequireNonNegative(p.responseRelativeTolerance);
         RequireFinite(p.budgetDenominatorFloor); RequireFinite(p.swingSingularFloor);
         if (p.budgetDenominatorFloor<=0 || p.swingSingularFloor<=0)
@@ -496,29 +598,84 @@ public:
         ArticulationDriveResult result;
         result.jointTorque.resize(Size()); result.delta.resize(Size());
         std::vector<ArticulationWrench> load(Size());
+        std::unique_ptr<Lazy> lazy;
+        if (p.useRdr2Lazy && p.authoredDriveCount!=0)
+        {
+            lazy=std::make_unique<Lazy>(*this);
+            if (externalRates)
+            {
+                if (externalRates->size()!=Size()) throw std::invalid_argument("Lazy external load count mismatch");
+                for (size_t k=0;k<Size();++k)
+                {
+                    const auto &x=(*externalRates)[k]; Finite(x.force); Finite(x.torque);
+                    if (Dot(x.force,x.force)!=0 || Dot(x.torque,x.torque)!=0)
+                        lazy->Push(k,{Scale(x.force,dt),Scale(x.torque,dt)});
+                }
+            }
+        }
         const Frame basis=Identity();
         const auto worldFrame=[&](size_t k,const Frame &local) -> Frame {
             ValidateFrame(local);
             return {MV(mRotation[k],local[0]),MV(mRotation[k],local[1]),MV(mRotation[k],local[2])};
         };
-        for (size_t k:mOrder)
+        // Reference iterates muscle indices, not tree traversal order. Lazy
+        // feedback makes this ordering observable for authored drives.
+        for (size_t k=0;k<Size();++k)
         {
             const auto &drive=drives[k]; const auto &j=mJoints[k];
+            for (const auto &limit:drive.soft) limit.Validate();
             if (!drive.enabled) continue;
-            if (j.kind==ArticulationJoint::Kind::Root)
-                throw std::invalid_argument("Root cannot have a parent-paired muscle drive");
-            Finite(drive.target); RequireNonNegative(drive.strength); RequireNonNegative(drive.damping);
+            RequireNonNegative(drive.strength); RequireNonNegative(drive.damping);
+            if (p.authoredDriveCount==0)
+            {
+                if (!(drive.strength>0)) continue;
+                Finite(drive.quaternionError);
+                const Vector parentSpin=j.kind==ArticulationJoint::Kind::Root ? Vector{}:worldSpin[j.parent];
+                const Vector relative=Sub(worldSpin[k],parentSpin);
+                const float stiffness=drive.strength*drive.strength;
+                const float damping=2.f*drive.damping*drive.strength;
+                const float denominator=1.f+dt*damping+dt*dt*stiffness;
+                RequireFinite(stiffness); RequireFinite(damping); RequireFinite(denominator);
+                const Vector acceleration=Scale(Sub(Scale(drive.quaternionError,stiffness),
+                    Scale(relative,damping+dt*stiffness)),1.f/denominator);
+                Finite(acceleration);
+                const float length=std::sqrt(Dot(acceleration,acceleration));
+                RequireFinite(length);
+                const Vector axis=length>0 ? Scale(acceleration,1.f/length):Vector{};
+                const float response=Dot(axis,Answer(k,axis));
+                if (response>p.quaternionResponseFloor)
+                {
+                    const Vector torque=Scale(acceleration,1.f/response);
+                    Finite(torque); result.jointTorque[k]=torque;
+                    load[k].torque=Add(load[k].torque,torque);
+                    if (j.kind!=ArticulationJoint::Kind::Root)
+                        load[j.parent].torque=Sub(load[j.parent].torque,torque);
+                }
+                continue;
+            }
+            if (k>=p.authoredDriveCount || j.kind==ArticulationJoint::Kind::Root) continue;
+            Finite(drive.target);
             const float swingBudget=TorqueBudget(drive.swingBaseBudget,j.budgetBlend,p.budgetDenominatorFloor,drive.cap);
             const float twistBudget=TorqueBudget(drive.twistBaseBudget,j.budgetBlend,p.budgetDenominatorFloor,drive.cap);
             const Frame parent=worldFrame(j.parent,drive.parentLocalFrame),child=worldFrame(k,drive.childLocalFrame);
-            const Vector spin=Sub(worldSpin[k],worldSpin[j.parent]);
+            const Vector childSpin=lazy ? lazy->Spin(k,worldSpin[k]):worldSpin[k];
+            const Vector parentSpin=lazy ? lazy->Spin(j.parent,worldSpin[j.parent]):worldSpin[j.parent];
+            const Vector spin=Sub(childSpin,parentSpin);
+            const auto held=[&](float acceleration,float speed,float at,float target) {
+                const double next=(double(acceleration)*dt+speed)*dt+at;
+                if (!(std::abs(acceleration)>p.crossingThreshold && (next-target)*(double(at)-target)<0))
+                    return acceleration;
+                if (!lazy) return 0.f;
+                const float landed=CheckedFloat(double(acceleration)-(next-target)/(double(dt)*dt));
+                return acceleration*landed<0 ? 0.f:landed;
+            };
             Vector torque{};
             if (j.kind==ArticulationJoint::Kind::Hinge)
             {
                 if (Dot(child[2],j.worldAxis)<.999f)
                     throw std::invalid_argument("Muscle frame and articulation hinge axes disagree");
                 const float at=HingeAngle(parent,child),speed=Dot(spin,child[2]);
-                const float acceleration=HeldAcceleration(drive.strength,drive.damping,at,drive.target[0],speed,dt,p.crossingThreshold);
+                const float acceleration=held(CheckedFloat(double(drive.target[0]-at)*drive.strength-double(speed)*drive.damping),speed,at,drive.target[0]);
                 const float response=Dot(child[2],Answer(k,child[2]));
                 // Reference compares k > floor; negative roundoff produces zero.
                 if (response>p.hingeResponseFloor)
@@ -539,10 +696,7 @@ public:
                     }
                     // Keep original target in the crossing test even for wrapped error.
                     acceleration[c]=CheckedFloat(double(error)*drive.strength-double(speed[c])*drive.damping);
-                    const double next=(double(acceleration[c])*dt+speed[c])*dt+at[c];
-                    if (std::abs(acceleration[c])>p.crossingThreshold &&
-                        (next-drive.target[c])*(double(at[c])-drive.target[c])<0)
-                        acceleration[c]=0;
+                    acceleration[c]=held(acceleration[c],speed[c],at[c],drive.target[c]);
                 }
                 Response columns{Answer(k,basis[0]),Answer(k,basis[1]),Answer(k,basis[2])};
                 SolveRankedResponse(columns,swing.WorldAcceleration(acceleration),
@@ -552,6 +706,59 @@ public:
             Finite(torque); result.jointTorque[k]=torque;
             load[k].torque=Add(load[k].torque,torque);
             load[j.parent].torque=Sub(load[j.parent].torque,torque);
+            if (lazy)
+            {
+                lazy->Push(k,{{},Scale(torque,dt)});
+                lazy->Push(j.parent,{{},Scale(torque,-dt)});
+            }
+        }
+        // Authored soft limits run AFTER muscles, using original body spins;
+        // neither the enabled flag, bounded budgets nor Lazy feedback apply.
+        for (size_t k=0;k<p.authoredDriveCount;++k)
+        {
+            const auto &drive=drives[k]; const auto &j=mJoints[k];
+            if (j.kind==ArticulationJoint::Kind::Root ||
+                !(drive.soft[0].enabled || drive.soft[1].enabled || drive.soft[2].enabled)) continue;
+            const Frame parent=worldFrame(j.parent,drive.parentLocalFrame),child=worldFrame(k,drive.childLocalFrame);
+            const auto dotZYX=[](const Vector &a,const Vector &b) {
+                return std::fma(a[0],b[0],std::fma(a[1],b[1],a[2]*b[2]));
+            };
+            const auto dotYZX=[](const Vector &a,const Vector &b) {
+                return std::fma(a[0],b[0],std::fma(a[2],b[2],a[1]*b[1]));
+            };
+            const auto speed=[&](const Vector &axis) {
+                return dotZYX(worldSpin[k],axis)-dotZYX(worldSpin[j.parent],axis);
+            };
+            Vector torque{};
+            if (j.kind==ArticulationJoint::Kind::Hinge)
+            {
+                const auto &axis=child[2];
+                const float v=dotYZX(worldSpin[k],axis)-dotYZX(worldSpin[j.parent],axis);
+                const float acceleration=drive.soft[0].Acceleration(HingeAngle(parent,child),v);
+                const Vector answer=Answer(k,axis);
+                const float response=float((double(axis[0])*answer[0]+double(axis[1])*answer[1])
+                    +double(axis[2])*answer[2]);
+                if (response>p.hingeResponseFloor) torque=Scale(axis,acceleration/response);
+            }
+            else
+            {
+                auto swing=DecomposeSwing(parent,child,p.swingSingularFloor);
+                swing.cs=dotZYX(swing.s,parent[1]); swing.sn=-dotYZX(swing.s,parent[0]);
+                const Vector at=swing.Angles();
+                const float q=speed(swing.across)/swing.k,ls=speed(swing.s),ts=speed(swing.bis)*swing.k;
+                const Vector v{std::fma(ls,swing.cs,q*swing.sn),std::fma(ls,swing.sn,-q*swing.cs),ts};
+                Vector acceleration{};
+                for (int c=0;c<3;++c) acceleration[c]=drive.soft[c].Acceleration(at[c],v[c]);
+                const Response columns{Answer(k,basis[0]),Answer(k,basis[1]),Answer(k,basis[2])};
+                torque=SolveSoftLimitResponse(columns,swing.WorldAcceleration(acceleration));
+            }
+            Finite(torque);
+            if (torque!=Vector{})
+            {
+                result.jointTorque[k]=Add(result.jointTorque[k],torque);
+                load[k].torque=Add(load[k].torque,torque);
+                load[j.parent].torque=Sub(load[j.parent].torque,torque);
+            }
         }
         for (auto &w:load) w.torque=Scale(w.torque,dt);
         const auto motion=Solve(load);

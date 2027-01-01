@@ -76,6 +76,7 @@ void IslandBuilder::PrepareNonContactConstraints(uint32 inNumConstraints, TempAl
 
 	// Store number of constraints
 	mNumConstraints = inNumConstraints;
+    mConstraintCapacity = inNumConstraints;
 
 	// Create constraint link buffer, not initialized so each constraint needs to be explicitly set
 	JPH_ASSERT(mConstraintLinks == nullptr);
@@ -158,7 +159,7 @@ void IslandBuilder::LinkConstraint(uint32 inConstraintIndex, uint32 inFirst, uin
 {
 	LinkBodies(inFirst, inSecond);
 
-	JPH_ASSERT(inConstraintIndex < mNumConstraints);
+	JPH_ASSERT(inConstraintIndex < mConstraintCapacity);
 	uint32 min_value = min(inFirst, inSecond); // Use fact that invalid index is 0xffffffff, we want the active body of two
 	JPH_ASSERT(min_value != Body::cInactiveIndex); // At least one of the bodies must be active
 	mConstraintLinks[inConstraintIndex] = min_value;
@@ -471,7 +472,7 @@ void IslandBuilder::ResetIslands(TempAllocator *inTempAllocator)
 	inTempAllocator->Free(mBodyIslands, mNumActiveBodies * sizeof(uint32));
 	mBodyIslands = nullptr;
 
-	inTempAllocator->Free(mConstraintLinks, mNumConstraints * sizeof(uint32));
+	inTempAllocator->Free(mConstraintLinks, mConstraintCapacity * sizeof(uint32));
 	mConstraintLinks = nullptr;
 
 #ifdef JPH_VALIDATE_ISLAND_BUILDER
@@ -484,6 +485,7 @@ void IslandBuilder::ResetIslands(TempAllocator *inTempAllocator)
 
 	mNumActiveBodies = 0;
 	mNumConstraints = 0;
+    mConstraintCapacity = 0;
 	mMaxContacts = 0;
 	mNumContacts = 0;
 	mNumIslands = 0;

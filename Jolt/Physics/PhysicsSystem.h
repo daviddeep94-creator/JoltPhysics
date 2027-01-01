@@ -67,6 +67,11 @@ public:
 	void						SetContactListener(ContactListener *inListener)				{ mContactManager.SetContactListener(inListener); }
 	ContactListener *			GetContactListener() const									{ return mContactManager.GetContactListener(); }
 
+    void SetContactVelocityResponseFactory(ContactConstraintManager::VelocityResponseFactory factory, void *user)
+    { mContactManager.SetVelocityResponseFactory(factory,user); }
+    bool HadContactVelocityResponseFailure() const { return mContactManager.HadVelocityResponseFailure(); }
+    void ReportContactVelocityResponseFailure() { mContactManager.ReportVelocityResponseFailure(); }
+
 	/// Listener that is notified whenever a contact point between a soft body and another body
 	void						SetSoftBodyContactListener(SoftBodyContactListener *inListener) { mSoftBodyContactListener = inListener; }
 	SoftBodyContactListener *	GetSoftBodyContactListener() const							{ return mSoftBodyContactListener; }
@@ -138,6 +143,8 @@ public:
 
 	/// Get a list of all constraints
 	Constraints					GetConstraints() const										{ return mConstraintManager.GetConstraints(); }
+    uint64                      GetConstraintTopologyRevision() const { return mConstraintManager.GetTopologyRevision(); }
+    uint64                      GetBodyTopologyRevision() const { return mBodyManager.GetTopologyRevision(); }
 
 	/// Optimize the broadphase, needed only if you've added many bodies prior to calling Update() for the first time.
 	/// Don't call this every frame as PhysicsSystem::Update spreads out the same work over multiple frames.
@@ -271,7 +278,7 @@ private:
 	void						JobSetupVelocityConstraints(float inDeltaTime, PhysicsUpdateContext::Step *ioStep) const;
 	void						JobBuildIslandsFromConstraints(PhysicsUpdateContext *ioContext, PhysicsUpdateContext::Step *ioStep);
 	void						JobFindCollisions(PhysicsUpdateContext::Step *ioStep, int inJobIndex);
-	void						JobFinalizeIslands(PhysicsUpdateContext *ioContext);
+	void						JobFinalizeIslands(PhysicsUpdateContext *ioContext, PhysicsUpdateContext::Step *ioStep);
 	void						JobBodySetIslandIndex();
 	void						JobSolveVelocityConstraints(PhysicsUpdateContext *ioContext, PhysicsUpdateContext::Step *ioStep);
 	void						JobPreIntegrateVelocity(PhysicsUpdateContext *ioContext, PhysicsUpdateContext::Step *ioStep);

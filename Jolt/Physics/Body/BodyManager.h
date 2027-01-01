@@ -57,6 +57,8 @@ public:
 
 	/// Gets the current amount of bodies that are in the body manager
 	uint							GetNumBodies() const;
+    // Exclusive world access required, as for checkpoint capture/restore.
+    uint64                          GetTopologyRevision() const { return mTopologyRevision; }
 
 	/// Gets the max bodies that we can support
 	uint							GetMaxBodies() const						{ return uint(mBodies.capacity()); }
@@ -342,6 +344,7 @@ private:
 
 	/// Current number of allocated bodies
 	uint							mNumBodies = 0;
+    uint64                          mTopologyRevision = 0; // Not rewound by state replay.
 
 	/// Indicates that there are no more freed body IDs
 	static constexpr uintptr_t		cBodyIDFreeListEnd = ~uintptr_t(0);

@@ -17,6 +17,9 @@
 
 JPH_SUPPRESS_WARNINGS_STD_BEGIN
 #include <atomic>
+#include <memory>
+#include <mutex>
+#include <vector>
 JPH_SUPPRESS_WARNINGS_STD_END
 
 JPH_NAMESPACE_BEGIN
@@ -59,6 +62,28 @@ public:
 	/// Default method is max(restitution1, restitution1)
 	void						SetCombineRestitution(CombineFunction inCombineRestitution)			{ mCombineRestitution = inCombineRestitution; }
 	CombineFunction				GetCombineRestitution() const										{ return mCombineRestitution; }
+
+    using VelocityResponseFactory = std::unique_ptr<AxisConstraintPart::VelocityResponse> (*)(
+        void *, const Body &, const Body &, const AxisConstraintPart &, Vec3Arg, float, float, float, float);
+    // Configure outside Update. Factory runs at native warm start, after row
+    // Jacobians exist; native lambda/friction/restitution code is unchanged.
+    void SetVelocityResponseFactory(VelocityResponseFactory factory, void *user)
+    { mVelocityResponseFactory=factory; mVelocityResponseUser=user;
+      if (factory) mVelocityResponseFailed.store(false,std::memory_order_relaxed); }
+    bool HasVelocityResponseFactory() const { return mVelocityResponseFactory!=nullptr; }
+    bool HadVelocityResponseFailure() const { return mVelocityResponseFailed.load(std::memory_order_relaxed); }
+    // Shared stage failures use the same latch as response construction: never
+    // fall back to independent native rows after a partial articulated frame.
+    void ReportVelocityResponseFailure()
+    { if (mVelocityResponseFactory) mVelocityResponseFailed.store(true,std::memory_order_relaxed); }
+    std::unique_ptr<AxisConstraintPart::VelocityResponse> CreateVelocityResponse(
+        const Body &a,const Body &b,const AxisConstraintPart &row,Vec3Arg axis,float invMassA,float invMassB,
+        float invInertiaScaleA,float invInertiaScaleB) const
+    {
+        if (HadVelocityResponseFailure()) return nullptr;
+        try { return mVelocityResponseFactory ? mVelocityResponseFactory(mVelocityResponseUser,a,b,row,axis,invMassA,invMassB,invInertiaScaleA,invInertiaScaleB):nullptr; }
+        catch (...) { mVelocityResponseFailed.store(true,std::memory_order_relaxed); return nullptr; }
+    }
 
 	/// Get the max number of contact constraints that are allowed
 	uint32						GetMaxConstraints() const											{ return mMaxConstraints; }
@@ -170,6 +195,12 @@ public:
 		outBody1 = constraint.mBody1;
 		outBody2 = constraint.mBody2;
 	}
+
+    // Freeze restitution inputs and bind articulated responses before ANY
+    // constraint/contact warm start writes velocities in this complete island.
+    void PrepareSharedVelocityConstraints(const uint32 *inBegin, const uint32 *inEnd);
+    // Freeze positional Jacobians for the complete island before any solver writes.
+    void PrepareSharedPositionConstraints(const uint32 *inBegin, const uint32 *inEnd);
 
 	/// Apply last frame's impulses as an initial guess for this frame's impulses
 	template <class MotionPropertiesCallback>
@@ -438,6 +469,11 @@ private:
 		float					mTreadCompression = 0.0f;
 		float					mTreadSlip = 0.0f;
 		float                   mStopBlend, mStopOffset; // Only read at full compression.
+        // Native restitution inputs retained until all free velocities exist.
+        float                   mRestitution=0, mSpeculativeBias=0, mGravityBias=0, mRestitutionThreshold=0;
+        // Substep-only shared position row. Ownership stays in mVelocityResponses.
+        const AxisConstraintPart::VelocityResponse *mPositionResponse=nullptr;
+        float mPositionSeparation=0, mPositionLambda=0;
 
 		/// Contact cache
 		CachedContactPoint *	mContactPoint;
@@ -515,6 +551,11 @@ private:
 
 	/// Listener that is notified whenever a contact point between two bodies is added/updated/removed
 	ContactListener *			mContactListener = nullptr;
+    VelocityResponseFactory mVelocityResponseFactory=nullptr;
+    void *mVelocityResponseUser=nullptr;
+    mutable std::atomic<bool> mVelocityResponseFailed{false};
+    std::mutex mVelocityResponseMutex;
+    std::vector<std::unique_ptr<AxisConstraintPart::VelocityResponse>> mVelocityResponses;
 
 	/// Functions that are used to combine friction and restitution of 2 bodies
 	CombineFunction				mCombineFriction = [](const Body &inBody1, const SubShapeID &, const Body &inBody2, const SubShapeID &) { return sqrt(inBody1.GetFriction() * inBody2.GetFriction()); };

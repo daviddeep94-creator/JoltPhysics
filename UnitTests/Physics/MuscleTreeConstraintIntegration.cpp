@@ -114,7 +114,7 @@ struct Pair
         settings.mDrives.resize(2);
         settings.mDrives[1]={true,Frame(frame),Frame(frame),{.1f,0,0},100,20,100,100,1000,false};
         settings.mArticulation={0,1.e-7f,3,3};
-        settings.mDriveParameters={0,.01f,1.e-8f,1.e-8f,1.e-5f,1.e-8f,false};
+        settings.mDriveParameters={0,.01f,1.e-8f,1.e-8f,1.e-5f,1.e-8f,false,2};
         muscle=new MuscleTreeConstraint(world.system,settings);
         Check(muscle->SubmitDrives(settings.mDrives,1),"initial submission");
     }
@@ -449,6 +449,7 @@ static TreeSample TreeJobs(bool threaded,bool large,bool splitEnabled=true)
     std::vector<Ref<TwoBodyConstraint>> hard;
     std::vector<size_t> parents;
     const int count=large?131:21;
+    s.mDriveParameters.authoredDriveCount=uint32_t(count);
     for (int k=0;k<count;++k)
     {
         const size_t parent=k<21?size_t(k?((k-1)/2):0):0;
@@ -551,7 +552,7 @@ static TreeSample MixedTreeJobs(bool threaded)
     JobSystemThreadPool pool(cMaxPhysicsJobs,cMaxPhysicsBarriers,threaded?3:0);
     auto &sys=w.system; auto &bi=sys.GetBodyInterface();
     MuscleTreeConstraintSettings s; s.SetEmbedded();
-    s.mArticulation={0,1.e-7f,3,3}; s.mDriveParameters={0,.01f,1.e-8f,1.e-8f,1.e-5f,1.e-8f,false};
+    s.mArticulation={0,1.e-7f,3,3}; s.mDriveParameters={0,.01f,1.e-8f,1.e-8f,1.e-5f,1.e-8f,false,21};
     std::vector<Vec3> initial,parentAnchor,childAnchor;
     std::vector<Quat> orientation;
     std::vector<Ref<TwoBodyConstraint>> hard;

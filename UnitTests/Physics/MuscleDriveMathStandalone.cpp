@@ -449,7 +449,7 @@ int main()
                 }
             }
         }
-        const ArticulationDriveParameters dp{0,.01f,1.e-8f,1.e-8f,1.e-5f,1.e-8f,false};
+        const ArticulationDriveParameters dp{0,.01f,1.e-8f,1.e-8f,1.e-5f,1.e-8f,false,2};
         const ArticulationDrive active{true,identity,identity,{.1f,0,0},100,20,100,100,1000,false};
         for (Kind kind:{Kind::Ball,Kind::Hinge})
         {

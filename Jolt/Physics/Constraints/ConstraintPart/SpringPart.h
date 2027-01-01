@@ -66,6 +66,8 @@ private:
 
 public:
 	inline void SetSoftness(float gamma) { mSoftness = gamma; }
+    inline float GetSoftness() const { return mSoftness; }
+    inline void SetBias(float bias) { mBias = bias; }
 
 	/// Turn off the spring and set a bias only
 	///

@@ -212,6 +212,10 @@ JPH_INLINE void ContactConstraintManager::WorldContactPoint::TemplatedCalculateF
 		mFrictionConstraint2.Deactivate();
 		return;
 	}
+    mRestitution=inTreadArea==0.f? inSettings.mCombinedRestitution:0.f;
+    mSpeculativeBias=speculative_contact_velocity_bias;
+    mGravityBias=gravity_dt_dot_normal;
+    mRestitutionThreshold=inMinVelocityForRestitution;
 	const bool elastic = inTreadArea > 0.0f && mTreadCompression < 1.0f;
 	mNonPenetrationConstraint.TemplatedCalculateConstraintProperties<Type1, Type2>(inInvM1, inInvI1, n1, inInvM2, inInvI2, n2, support, elastic? spring_bias : normal_velocity_bias);
 	if (elastic) mNonPenetrationConstraint.SetVelocitySoftness(softness);
@@ -1655,6 +1659,8 @@ void ContactConstraintManager::WarmStartVelocityConstraints(const uint32 *inCons
 		EMotionType motion_type2 = body2.GetMotionType();
 		MotionProperties *motion_properties2 = body2.GetMotionPropertiesUnchecked();
 
+        // Articulated response and restitution were prepared for the complete
+        // island before either constraint or contact warm start.
 		// Dispatch to the correct templated form
 		// Note: Warm starting doesn't differentiate between kinematic/static bodies so we handle both as static bodies
 		if (motion_type1 == EMotionType::Dynamic)
@@ -1662,22 +1668,66 @@ void ContactConstraintManager::WarmStartVelocityConstraints(const uint32 *inCons
 			if (motion_type2 == EMotionType::Dynamic)
 			{
 				sWarmStartConstraint<EMotionType::Dynamic, EMotionType::Dynamic>(constraint, motion_properties1, motion_properties2, inWarmStartImpulseRatio);
-
 				ioCallback(motion_properties2);
 			}
 			else
 				sWarmStartConstraint<EMotionType::Dynamic, EMotionType::Static>(constraint, motion_properties1, motion_properties2, inWarmStartImpulseRatio);
-
 			ioCallback(motion_properties1);
 		}
 		else
 		{
 			JPH_ASSERT(motion_type2 == EMotionType::Dynamic);
-
 			sWarmStartConstraint<EMotionType::Static, EMotionType::Dynamic>(constraint, motion_properties1, motion_properties2, inWarmStartImpulseRatio);
-
 			ioCallback(motion_properties2);
 		}
+	}
+}
+
+void ContactConstraintManager::PrepareSharedVelocityConstraints(const uint32 *inBegin, const uint32 *inEnd)
+{
+    JPH_ASSERT(mVelocityResponseFactory!=nullptr);
+    for (const uint32 *idx=inBegin;idx<inEnd;++idx)
+    {
+        ContactConstraint &constraint=mConstraints[*idx];
+        Body &body1=*constraint.mBody1, &body2=*constraint.mBody2;
+        {
+            Vec3 t1,t2; constraint.GetTangents(t1,t2);
+            const Vec3 normal=constraint.mTread>0 ? Vec3::sLoadFloat3Unsafe(constraint.mSupportNormal):constraint.GetWorldSpaceNormal();
+            for (auto &wcp:constraint.mContactPoints)
+            {
+                if (wcp.mRestitution>0.f && wcp.mNonPenetrationConstraint.IsActive())
+                {
+                    const auto &row=wcp.mNonPenetrationConstraint;
+                    float speed=0;
+                    if (!body1.IsStatic()) speed-=normal.Dot(body1.GetLinearVelocity())+row.GetAngularJacobian1().Dot(body1.GetAngularVelocity());
+                    if (!body2.IsStatic()) speed+=normal.Dot(body2.GetLinearVelocity())+row.GetAngularJacobian2().Dot(body2.GetAngularVelocity());
+                    const float bias=(speed < -wcp.mRestitutionThreshold && speed < -wcp.mSpeculativeBias)
+                        ? wcp.mRestitution*(speed-wcp.mGravityBias):wcp.mSpeculativeBias;
+                    wcp.mNonPenetrationConstraint.SetVelocityBias(bias);
+                }
+                auto bind=[&](AxisConstraintPart &row,Vec3Arg axis)
+                {
+                    if (!row.IsActive()) return;
+                    auto response=CreateVelocityResponse(body1,body2,row,axis,
+                        constraint.mInvMass1,constraint.mInvMass2,constraint.mInvInertiaScale1,constraint.mInvInertiaScale2);
+                    if (!response)
+                    {
+                        if (HadVelocityResponseFailure()) row.Deactivate();
+                        return;
+                    }
+                    const auto *ptr=response.get();
+                    {
+                        std::lock_guard<std::mutex> lock(mVelocityResponseMutex);
+                        try { mVelocityResponses.push_back(std::move(response)); }
+                        catch (...) { mVelocityResponseFailed.store(true,std::memory_order_relaxed); row.Deactivate(); return; }
+                    }
+                    row.SetVelocityResponse(ptr);
+                };
+                bind(wcp.mNonPenetrationConstraint,normal);
+                bind(wcp.mFrictionConstraint1,t1);
+                bind(wcp.mFrictionConstraint2,t2);
+            }
+        }
 	}
 }
 
@@ -1847,6 +1897,39 @@ void ContactConstraintManager::StoreAppliedImpulses(const uint32 *inConstraintId
 	}
 }
 
+void ContactConstraintManager::PrepareSharedPositionConstraints(const uint32 *inBegin, const uint32 *inEnd)
+{
+    JPH_ASSERT(mVelocityResponseFactory);
+    for (const uint32 *idx=inBegin;idx<inEnd;++idx)
+    {
+        ContactConstraint &constraint=mConstraints[*idx];
+        Body &body1=*constraint.mBody1, &body2=*constraint.mBody2;
+        const Vec3 normal=constraint.GetWorldSpaceNormal();
+        for (WorldContactPoint &wcp:constraint.mContactPoints)
+        {
+            if (constraint.mTread>0.0f && wcp.mTreadCompression<1.0f) continue;
+            const RVec3 p1=body1.GetCenterOfMassTransform()*Vec3::sLoadFloat3Unsafe(wcp.mContactPoint->mPosition1);
+            const RVec3 p2=body2.GetCenterOfMassTransform()*Vec3::sLoadFloat3Unsafe(wcp.mContactPoint->mPosition2);
+            wcp.CalculateNonPenetrationConstraintProperties(body1,constraint.mInvMass1,constraint.mInvInertiaScale1,
+                body2,constraint.mInvMass2,constraint.mInvInertiaScale2,p1,p2,normal);
+            auto &row=wcp.mNonPenetrationConstraint;
+            auto response=CreateVelocityResponse(body1,body2,row,normal,
+                constraint.mInvMass1,constraint.mInvMass2,constraint.mInvInertiaScale1,constraint.mInvInertiaScale2);
+            if (HadVelocityResponseFailure()) { row.Deactivate(); return; }
+            if (!response) continue;
+            const auto *ptr=response.get();
+            {
+                std::lock_guard<std::mutex> lock(mVelocityResponseMutex);
+                try { mVelocityResponses.push_back(std::move(response)); }
+                catch (...) { mVelocityResponseFailed.store(true,std::memory_order_relaxed); row.Deactivate(); return; }
+            }
+            wcp.mPositionResponse=ptr;
+            wcp.mPositionSeparation=max(Vec3(p2-p1).Dot(normal)+mPhysicsSettings.mPenetrationSlop,
+                -mPhysicsSettings.mMaxPenetrationDistance);
+        }
+    }
+}
+
 bool ContactConstraintManager::SolvePositionConstraints(const uint32 *inConstraintIdxBegin, const uint32 *inConstraintIdxEnd)
 {
 	JPH_PROFILE_FUNCTION();
@@ -1861,36 +1944,51 @@ bool ContactConstraintManager::SolvePositionConstraints(const uint32 *inConstrai
 		Body &body1 = *constraint.mBody1;
 		Body &body2 = *constraint.mBody2;
 
-		// Get transforms
-		RMat44 transform1 = body1.GetCenterOfMassTransform();
-		RMat44 transform2 = body2.GetCenterOfMassTransform();
-
 		Vec3 ws_normal = constraint.GetWorldSpaceNormal();
 
 		for (WorldContactPoint &wcp : constraint.mContactPoints)
 		{
+            // Preparation can fail before a point receives its response. Stop
+            // before dispatch so such points cannot fall back to native mass.
+            if (HadVelocityResponseFailure()) return any_impulse_applied;
 			// Outer tread points are compliant and must not push the tire out positionally.
 			if (constraint.mTread > 0.0f && wcp.mTreadCompression < 1.0f) continue;
 
-			// Calculate new contact point positions in world space (the bodies may have moved)
-			RVec3 p1 = transform1 * Vec3::sLoadFloat3Unsafe(wcp.mContactPoint->mPosition1);
-			RVec3 p2 = transform2 * Vec3::sLoadFloat3Unsafe(wcp.mContactPoint->mPosition2);
-
-			// Calculate separation along the normal (negative if interpenetrating)
-			// Allow a little penetration by default (PhysicsSettings::mPenetrationSlop) to avoid jittering between contact/no-contact which wipes out the contact cache and warm start impulses
-			// Clamp penetration to a max PhysicsSettings::mMaxPenetrationDistance so that we don't apply a huge impulse if we're penetrating a lot
-			float separation = max(Vec3(p2 - p1).Dot(ws_normal) + mPhysicsSettings.mPenetrationSlop, -mPhysicsSettings.mMaxPenetrationDistance);
-
-			// Only enforce constraint when separation < 0 (otherwise we're apart)
-			if (separation < 0.0f)
-			{
-				// Update constraint properties (bodies may have moved)
-				wcp.CalculateNonPenetrationConstraintProperties(body1, constraint.mInvMass1, constraint.mInvInertiaScale1, body2, constraint.mInvMass2, constraint.mInvInertiaScale2, p1, p2, ws_normal);
-
-				// Solve position errors
-				if (wcp.mNonPenetrationConstraint.SolvePositionConstraintWithMassOverride(body1, constraint.mInvMass1, body2, constraint.mInvMass2, ws_normal, separation, mPhysicsSettings.mBaumgarte))
-					any_impulse_applied = true;
-			}
+            auto &row=wcp.mNonPenetrationConstraint;
+            if (const auto *response=wcp.mPositionResponse)
+            {
+                const float inverse_mass=response->GetInverseEffectiveMass();
+                if (!(inverse_mass>0)) continue;
+                // The target is fixed; only the accumulated displacement is
+                // fed back. Clamp TOTAL lambda, allowing a signed withdrawal
+                // of a previous separating push, never a net attractive push.
+                const float next=max(0.0f,wcp.mPositionLambda
+                    -(mPhysicsSettings.mBaumgarte*wcp.mPositionSeparation+response->GetPositionError())/inverse_mass);
+                const float delta=next-wcp.mPositionLambda;
+                if (!std::isfinite(next) || !std::isfinite(delta))
+                { mVelocityResponseFailed.store(true,std::memory_order_relaxed); continue; }
+                if (delta!=0.0f)
+                {
+                    if (!response->ApplyPosition(delta))
+                    {
+                        mVelocityResponseFailed.store(true,std::memory_order_relaxed);
+                        return any_impulse_applied;
+                    }
+                    wcp.mPositionLambda=next;
+                    any_impulse_applied=true;
+                }
+                continue;
+            }
+            // Ordinary native rows retain their nonlinear per-iteration geometry.
+            const RVec3 p1=body1.GetCenterOfMassTransform()*Vec3::sLoadFloat3Unsafe(wcp.mContactPoint->mPosition1);
+            const RVec3 p2=body2.GetCenterOfMassTransform()*Vec3::sLoadFloat3Unsafe(wcp.mContactPoint->mPosition2);
+            const float separation=max(Vec3(p2-p1).Dot(ws_normal)+mPhysicsSettings.mPenetrationSlop,
+                -mPhysicsSettings.mMaxPenetrationDistance);
+            if (separation>=0.0f) continue;
+            wcp.CalculateNonPenetrationConstraintProperties(body1, constraint.mInvMass1, constraint.mInvInertiaScale1, body2, constraint.mInvMass2, constraint.mInvInertiaScale2, p1, p2, ws_normal);
+            row.SetVelocityResponse(nullptr);
+            if (row.SolvePositionConstraintWithMassOverride(body1, constraint.mInvMass1, body2, constraint.mInvMass2, ws_normal, separation, mPhysicsSettings.mBaumgarte, 0.0f))
+                any_impulse_applied = true;
 		}
 	}
 
@@ -1899,12 +1997,16 @@ bool ContactConstraintManager::SolvePositionConstraints(const uint32 *inConstrai
 
 void ContactConstraintManager::RecycleConstraintBuffer()
 {
+    // Previous substep jobs have finished before slots are reused.
+    mVelocityResponses.clear();
 	// Reset constraint array
 	mNumConstraints = 0;
 }
 
 void ContactConstraintManager::FinishConstraintBuffer()
 {
+    // All solve jobs have finished; rows no longer use these responses.
+    mVelocityResponses.clear();
 	// Free constraints buffer
 	mUpdateContext->mTempAllocator->Free(mConstraints, mMaxConstraints * sizeof(ContactConstraint));
 	mConstraints = nullptr;

@@ -29,6 +29,9 @@ public:
 
 	/// Prepare for simulation step by allocating space for the non-contact constraints
 	void					PrepareNonContactConstraints(uint32 inNumConstraints, TempAllocator *inTempAllocator);
+    // Reserve total world capacity up front; publish late active count only
+    // after collision workers have joined.
+    void                    SetNumNonContactConstraints(uint32 count) { JPH_ASSERT(count<=mConstraintCapacity); mNumConstraints=count; }
 
 	/// Link two bodies by their index in the BodyManager::mActiveBodies list to form islands
 	void					LinkBodies(uint32 inFirst, uint32 inSecond);
@@ -123,6 +126,7 @@ private:
 	// Counters
 	uint32					mMaxActiveBodies;								///< Maximum size of the active bodies list (see BodyManager::mActiveBodies)
 	uint32					mNumActiveBodies = 0;							///< Number of active bodies passed to
+    uint32                  mConstraintCapacity = 0;
 	uint32					mNumConstraints = 0;							///< Size of the constraint list (see ConstraintManager::mConstraints)
 	uint32					mMaxContacts = 0;								///< Maximum amount of contacts supported
 	uint32					mNumContacts = 0;								///< Size of the contacts list (see ContactConstraintManager::mNumConstraints)
