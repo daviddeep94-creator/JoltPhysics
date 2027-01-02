@@ -23,6 +23,7 @@
 #include <Jolt/Physics/Collision/SimShapeFilterWrapper.h>
 #include <Jolt/Physics/Collision/InternalEdgeRemovingCollector.h>
 #include <Jolt/Physics/Constraints/CalculateSolverSteps.h>
+#include <Jolt/Physics/Constraints/MuscleTreeConstraint.h>
 #include <Jolt/Physics/Constraints/ConstraintPart/AxisConstraintPart.h>
 #include <Jolt/Physics/DeterminismLog.h>
 #include <Jolt/Physics/SoftBody/SoftBodyMotionProperties.h>
@@ -249,8 +250,9 @@ EPhysicsUpdateError PhysicsSystem::Update(float inDeltaTime, int inCollisionStep
 	// Leave 1 thread for update broadphase prepare and 1 for apply gravity
 	int num_determine_active_constraints_jobs = max(1, min(((int)mConstraintManager.GetNumConstraints() + cDetermineActiveConstraintsBatchSize - 1) / cDetermineActiveConstraintsBatchSize, max_concurrency - 2));
 
-	// Number of setup velocity constraints jobs to run depends on number of constraints.
-	int num_setup_velocity_constraints_jobs = max(1, min(((int)mConstraintManager.GetNumConstraints() + cSetupVelocityConstraintsBatchSize - 1) / cSetupVelocityConstraintsBatchSize, max_concurrency));
+	// Shared setup runs once in FinalizeIslands, after all pose/free-motion publication.
+	// Do not create parallel setup jobs that can only return without sampling.
+	int num_setup_velocity_constraints_jobs = mContactManager.HasVelocityResponseFactory()? 0 : max(1, min(((int)mConstraintManager.GetNumConstraints() + cSetupVelocityConstraintsBatchSize - 1) / cSetupVelocityConstraintsBatchSize, max_concurrency));
 
 	// Number of find collisions jobs to run depends on number of active bodies.
 	// Note that when we have more than 1 thread, we always spawn at least 2 find collisions jobs so that the first job can wait for build islands from constraints
@@ -361,8 +363,6 @@ EPhysicsUpdateError PhysicsSystem::Update(float inDeltaTime, int inCollisionStep
 					{
 						context.mPhysicsSystem->JobSetupVelocityConstraints(context.mStepDeltaTime, &step);
 
-                        if (context.mPhysicsSystem->mContactManager.HasVelocityResponseFactory())
-                            step.mFinalizeIslands.RemoveDependency();
 						JobHandle::sRemoveDependencies(step.mSolveVelocityConstraints);
 					}, num_determine_active_constraints_jobs + 1); // depends on: determine active constraints, finish building jobs
 
@@ -373,6 +373,9 @@ EPhysicsUpdateError PhysicsSystem::Update(float inDeltaTime, int inCollisionStep
 
                     if (context.mPhysicsSystem->mContactManager.HasVelocityResponseFactory())
                     {
+                        // Job dependency release/acquire publishes body poses, cached AABBs,
+                        // broadphase leaves and free velocities to both kinds of readers.
+                        // Neither reader may overlap PreparePreContact's geometry writes.
                         step.mBroadPhasePrepare.RemoveDependency();
                         JobHandle::sRemoveDependencies(step.mFindCollisions);
                     }
@@ -391,7 +394,8 @@ EPhysicsUpdateError PhysicsSystem::Update(float inDeltaTime, int inCollisionStep
 						step.mBuildIslandsFromConstraints.RemoveDependency();
 
 						// Kick these jobs last as they will use up all CPU cores leaving no space for the previous job, we prefer setup velocity constraints to finish first so we kick it first
-						JobHandle::sRemoveDependencies(step.mSetupVelocityConstraints);
+						if (!step.mSetupVelocityConstraints.empty())
+							JobHandle::sRemoveDependencies(step.mSetupVelocityConstraints);
 						JobHandle::sRemoveDependencies(step.mFindCollisions);
 					}, num_step_listener_jobs > 0? num_step_listener_jobs : previous_step_dependency_count); // depends on: step listeners (or previous step if no step listeners)
 
@@ -423,8 +427,9 @@ EPhysicsUpdateError PhysicsSystem::Update(float inDeltaTime, int inCollisionStep
                         step.mUpdateBroadphaseFinalize.RemoveDependency();
 
 					JobHandle::sRemoveDependencies(step.mSolveVelocityConstraints);
-					step.mBodySetIslandIndex.RemoveDependency();
-				}, num_find_collisions_jobs + 2 + (mContactManager.HasVelocityResponseFactory()? num_setup_velocity_constraints_jobs : 0)); // Shared late joins append only after setup readers finish.
+                    if (!context.mPhysicsSystem->mContactManager.HasVelocityResponseFactory())
+					    step.mBodySetIslandIndex.RemoveDependency();
+				}, num_find_collisions_jobs + 2); // depends on: collision workers, build islands, finish building jobs; shared setup executes here.
 
 			// Unblock previous job
 			// Note: technically we could release find collisions here but we don't want to because that could make them run before 'setup velocity constraints' which means that job won't have a thread left
@@ -507,7 +512,8 @@ EPhysicsUpdateError PhysicsSystem::Update(float inDeltaTime, int inCollisionStep
 					}, num_setup_velocity_constraints_jobs + 2); // depends on: finalize islands, setup velocity constraints, finish building jobs.
 
 			// We prefer setup velocity constraints to finish first so we kick it first
-			JobHandle::sRemoveDependencies(step.mSetupVelocityConstraints);
+			if (!step.mSetupVelocityConstraints.empty())
+				JobHandle::sRemoveDependencies(step.mSetupVelocityConstraints);
 			JobHandle::sRemoveDependencies(step.mFindCollisions);
 
 			// Finalize islands is a dependency on find collisions so it can go last
@@ -810,10 +816,8 @@ void PhysicsSystem::JobApplyGravity(const PhysicsUpdateContext *ioContext, Physi
 
 void PhysicsSystem::JobSetupVelocityConstraints(float inDeltaTime, PhysicsUpdateContext::Step *ioStep) const
 {
-    // Shared trees replace endpoint free velocities after gravity. Preparing
-    // ordinary spring/damper rows in this parallel job would sample old or
-    // partially integrated velocities; defer setup to the exclusive boundary.
-    if (mContactManager.HasVelocityResponseFactory()) return;
+    // Only scheduled without a shared response factory. Shared spring/damper
+    // rows sample final endpoint poses/free velocities once in FinalizeIslands.
 #ifdef JPH_ENABLE_ASSERTS
 	// We only read positions
 	BodyAccess::Grant grant(BodyAccess::EAccess::None, BodyAccess::EAccess::Read);
@@ -853,6 +857,15 @@ void PhysicsSystem::JobBuildIslandsFromConstraints(PhysicsUpdateContext *ioConte
     // shared free velocity must exist before any collision worker starts.
     if (mContactManager.HasVelocityResponseFactory())
     {
+        const uint32 membership_size=max<uint32>(1,mConstraintManager.GetNumConstraints());
+        uint8 *membership=static_cast<uint8 *>(ioContext->mTempAllocator->Allocate(membership_size));
+        // Ordinary joints can wake a tree absent from the initial snapshot.
+        // Close activation before ANY pre-contact pose/free-motion publication.
+        ioStep->mNumActiveConstraints=mConstraintManager.AppendLateIslandConstraints(
+            ioContext->mActiveConstraints,ioStep->mNumActiveConstraints,
+            mIslandBuilder,mBodyManager,membership,true,false);
+        ioContext->mTempAllocator->Free(membership,membership_size);
+        mIslandBuilder.SetNumNonContactConstraints(ioStep->mNumActiveConstraints);
         for (uint32 k=0;k<ioStep->mNumActiveConstraints;++k)
         {
             Constraint *constraint=ioContext->mActiveConstraints[k];
@@ -1192,11 +1205,13 @@ void PhysicsSystem::ProcessBodyPair(ContactAllocator &ioContactAllocator, const 
 							break;
 
 						case ValidateResult::RejectContact:
-							// Skip this contact
+                            MuscleTreeConstraint::RecordContactRejection(*mBody1,*mBody2,
+                                inResult.mSubShapeID1,inResult.mSubShapeID2,false);
 							return;
 
 						case ValidateResult::RejectAllContactsForThisBodyPair:
-							// Skip this and early out
+                            MuscleTreeConstraint::RecordContactRejection(*mBody1,*mBody2,
+                                inResult.mSubShapeID1,inResult.mSubShapeID2,true);
 							ForceEarlyOut();
 							return;
 						}
@@ -1264,6 +1279,8 @@ void PhysicsSystem::ProcessBodyPair(ContactAllocator &ioContactAllocator, const 
 
 			// Add the contacts. Voxel step break verdict: broken means no contacts for this body pair.
 			const bool skip_contacts = VoxelShape::sConsumeStepBreakVerdict();
+			if (skip_contacts)
+				MuscleTreeConstraint::RecordContactRejection(*body1, *body2, SubShapeID(), SubShapeID(), true);
 			if (!skip_contacts)
 				for (ContactManifold &manifold : collector.mManifolds)
 				{
@@ -1314,11 +1331,13 @@ void PhysicsSystem::ProcessBodyPair(ContactAllocator &ioContactAllocator, const 
 							break;
 
 						case ValidateResult::RejectContact:
-							// Skip this contact
+                            MuscleTreeConstraint::RecordContactRejection(*mBody1,*mBody2,
+                                inResult.mSubShapeID1,inResult.mSubShapeID2,false);
 							return;
 
 						case ValidateResult::RejectAllContactsForThisBodyPair:
-							// Skip this and early out
+                            MuscleTreeConstraint::RecordContactRejection(*mBody1,*mBody2,
+                                inResult.mSubShapeID1,inResult.mSubShapeID2,true);
 							ForceEarlyOut();
 							return;
 						}
@@ -1361,6 +1380,8 @@ void PhysicsSystem::ProcessBodyPair(ContactAllocator &ioContactAllocator, const 
 
 			// Add the contacts. Voxel step break verdict: broken means no contacts for this body pair.
 			const bool skip_contacts = VoxelShape::sConsumeStepBreakVerdict();
+			if (skip_contacts)
+				MuscleTreeConstraint::RecordContactRejection(*body1, *body2, SubShapeID(), SubShapeID(), true);
 			if (!skip_contacts)
 				for (ContactManifold &manifold : collector.mManifolds)
 					constraint_created |= mContactManager.AddContactConstraint(ioContactAllocator, body_pair_handle, *body1, *body2, manifold);
@@ -1645,9 +1666,9 @@ void PhysicsSystem::JobSolveVelocityConstraints(PhysicsUpdateContext *ioContext,
 						break;
 				}
 
-                if (mContactManager.HasVelocityResponseFactory())
-                    for (const uint32 *idx=constraints_begin;idx<constraints_end;++idx)
-                        active_constraints[*idx]->FinishVelocitySolve();
+                // Shared middle()/cap/damp must include CCD impulses too.
+                // The single CCD resolve boundary finishes active trees after
+                // all island velocity jobs and all continuous responses join.
 
 				// Save back the lambdas in the contact cache for the warm start of the next physics update
 				mContactManager.StoreAppliedImpulses(contacts_begin, contacts_end);
@@ -1771,7 +1792,10 @@ void PhysicsSystem::JobIntegrateVelocity(const PhysicsUpdateContext *ioContext, 
             // Published trees sweep the actual before -> joined endpoint motion,
             // not a second displacement computed from post-contact velocities.
             const RVec3 sweep_start=pose_integrated? mp->GetArticulatedStartPosition() : body.GetCenterOfMassPosition();
-            const Quat sweep_rotation=pose_integrated? mp->GetArticulatedStartRotation() : body.GetRotation();
+            // Jolt rotates before its linear cast. The fixed reference likewise
+            // casts saved translations with the CURRENT qa/qc (ragdoll::cast_shapes),
+            // not the saved before rotation. Keep that selection on both sides.
+            const Quat sweep_rotation=body.GetRotation();
             Vec3 delta_pos=pose_integrated? Vec3(body.GetCenterOfMassPosition()-sweep_start) : body.GetLinearVelocity()*delta_time;
 
 			// If the position should be updated (or if it is delayed because of CCD)
@@ -1814,6 +1838,8 @@ void PhysicsSystem::JobIntegrateVelocity(const PhysicsUpdateContext *ioContext, 
 			{
                 // Late joins / ordinary bodies still integrate here. Initial
                 // shared trees have already published both translation and rotation.
+                // Skip only the pose write: discrete / below-threshold bodies
+                // must still retire the CCD slot and publish late-active bounds.
                 if (!pose_integrated) body.AddPositionStep(delta_pos);
 
 				// If the body was activated due to an earlier CCD step it will have an index in the active
@@ -1902,13 +1928,13 @@ inline static PhysicsUpdateContext::Step::CCDBody *sGetCCDBody(const Body &inBod
 	if (motion_properties == nullptr)
 		return nullptr;
 
-	// If it is not active it cannot have a CCD body
+	// The mapping covers the integration snapshot, not bodies activated while
+	// resolving CCD. Newly appended active bodies have no registered cast.
 	uint32 active_index = motion_properties->GetIndexInActiveBodiesInternal();
-	if (active_index == Body::cInactiveIndex)
+	if (active_index >= inStep->mNumActiveBodyToCCDBody)
 		return nullptr;
 
-	// Check if the active body has a corresponding CCD body
-	JPH_ASSERT(active_index < inStep->mNumActiveBodyToCCDBody); // Ensure that the body has a mapping to CCD body
+	// Check if the integrated body has a corresponding CCD body
 	int ccd_index = inStep->mActiveBodyToCCDBody[active_index];
 	if (ccd_index < 0)
 		return nullptr;
@@ -2200,6 +2226,59 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 			manifold.mPenetrationDepth = cast_shape_result.mPenetrationDepth;
 			manifold.mWorldSpaceNormal = ccd_body.mContactNormal;
 
+            // Reference cast_shapes returns local witnesses; manifold projects
+            // each shared endpoint at its already moved/rejoined solve pose.
+            // The linear cast uses that same rotation, so projection is just
+            // the remaining COM translation, with no inverse/forward rotation.
+            const auto *mp2=body2.GetMotionPropertiesUnchecked();
+            const bool shared1=body.GetMotionProperties()->HasArticulatedVelocityOwner();
+            const bool shared2=mp2!=nullptr && mp2->HasArticulatedVelocityOwner();
+            if (shared1 || shared2)
+            {
+                if (shared1)
+                {
+                    const Vec3 remaining=Vec3(body.GetCenterOfMassPosition()-ccd_body.mStartPosition)
+                        -ccd_body.mFraction*ccd_body.mDeltaPosition;
+                    for (Vec3 &point:manifold.mRelativeContactPointsOn1) point+=remaining;
+                }
+                if (shared2)
+                {
+                    const CCDBody *cast2=sGetCCDBody(body2,ioStep);
+                    if (cast2!=nullptr)
+                    {
+                        const Vec3 remaining=Vec3(body2.GetCenterOfMassPosition()-cast2->mStartPosition)
+                            -ccd_body.mFraction*cast2->mDeltaPosition;
+                        for (Vec3 &point:manifold.mRelativeContactPointsOn2) point+=remaining;
+                    }
+                }
+                // Jolt's normal points from 1 to 2; the reference uses the
+                // opposite sign for gap. Keep Jolt's penetration convention.
+                manifold.mPenetrationDepth=(manifold.mRelativeContactPointsOn1[0]
+                    -manifold.mRelativeContactPointsOn2[0]).Dot(manifold.mWorldSpaceNormal);
+            }
+
+            // Persist only the deepest geometric witness, not the manifold or
+            // callback outcome. Resolve may still cancel this query's hit.
+            if (mContactManager.HasVelocityResponseFactory() && body2.IsRigidBody())
+            {
+                size_t deepest=0;
+                float gap=FLT_MAX;
+                for (size_t k=0;k<manifold.mRelativeContactPointsOn1.size();++k)
+                {
+                    const float d=(manifold.mRelativeContactPointsOn2[k]
+                        -manifold.mRelativeContactPointsOn1[k]).Dot(manifold.mWorldSpaceNormal);
+                    if (d<gap) { gap=d; deepest=k; }
+                }
+                const CCDBody *cast2=sGetCCDBody(body2,ioStep);
+                const RVec3 com1=shared1 ? body.GetCenterOfMassPosition()
+                    :ccd_body.mStartPosition+ccd_body.mFraction*ccd_body.mDeltaPosition;
+                const RVec3 com2=cast2 && !shared2 ? cast2->mStartPosition
+                    +ccd_body.mFraction*cast2->mDeltaPosition:body2.GetCenterOfMassPosition();
+                ccd_body.mHeldLocal1=Vec3(manifold.mBaseOffset+manifold.mRelativeContactPointsOn1[deepest]-com1);
+                ccd_body.mHeldLocal2=Vec3(manifold.mBaseOffset+manifold.mRelativeContactPointsOn2[deepest]-com2);
+                ccd_body.mSubShapeID1=manifold.mSubShapeID1;
+            }
+
 			// Call contact point callbacks
 			mContactManager.OnCCDContactAdded(contact_allocator, body, body2, manifold, ccd_body.mContactSettings);
 
@@ -2221,7 +2300,18 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 					ccd_body.mContactPointOn2 = manifold.mBaseOffset + average_contact_point;
 				}
 				else
-					ccd_body.mContactPointOn2 = manifold.mBaseOffset + cast_shape_result.mContactPointOn2;
+					ccd_body.mContactPointOn2 = manifold.mBaseOffset + (shared1 || shared2
+                        ? manifold.mRelativeContactPointsOn2[0] : cast_shape_result.mContactPointOn2);
+                // A sleeping tree may acquire its owner only in serial resolve.
+                // Preserve endpoint 1 while query geometry is still available;
+                // native-only response continues using endpoint 2 as before.
+                if (mContactManager.HasVelocityResponseFactory())
+                {
+                    Vec3 average=Vec3::sZero();
+                    for (const Vec3 &point:manifold.mRelativeContactPointsOn1) average+=point;
+                    ccd_body.mContactPointOn1=manifold.mBaseOffset
+                        +average/float(manifold.mRelativeContactPointsOn1.size());
+                }
 			}
 		}
 	}
@@ -2272,6 +2362,50 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 				});
 		}
 
+        const bool shared_world=mContactManager.HasVelocityResponseFactory();
+        const uint32 membership_size=shared_world? max<uint32>(1,mConstraintManager.GetNumConstraints()) : 0;
+        uint8 *membership=nullptr;
+        JPH_SCOPE_EXIT([&]{ if (membership!=nullptr) temp_allocator->Free(membership,membership_size); });
+        bool initialize_membership=true;
+        uint32 prepared_bodies=mBodyManager.GetNumActiveBodies(EBodyType::RigidBody);
+        auto prepare_late_constraints=[&]
+        {
+            if (membership==nullptr)
+                membership=static_cast<uint8 *>(temp_allocator->Allocate(membership_size));
+            const uint32 first=ioStep->mNumActiveConstraints;
+            ioStep->mNumActiveConstraints=mConstraintManager.AppendLateIslandConstraints(
+                ioContext->mActiveConstraints,ioStep->mNumActiveConstraints,
+                mIslandBuilder,mBodyManager,membership,initialize_membership);
+            initialize_membership=false;
+            const uint32 added=uint32(ioStep->mNumActiveConstraints)-first;
+            const uint32 body_count=mBodyManager.GetNumActiveBodies(EBodyType::RigidBody);
+            if (added>0)
+            {
+                // Sleeping constraints missed the ordinary velocity jobs. Solve
+                // only this closed suffix before its first continuous impulse;
+                // do not replay old islands or move any queried geometry.
+                uint32 *indices=static_cast<uint32 *>(temp_allocator->Allocate(added*sizeof(uint32)));
+                JPH_SCOPE_EXIT([&]{ temp_allocator->Free(indices,added*sizeof(uint32)); });
+                for (uint32 k=0;k<added;++k) indices[k]=first+k;
+                if (mPhysicsSettings.mDeterministicSimulation)
+                    ConstraintManager::sSortConstraints(ioContext->mActiveConstraints,indices,indices+added);
+                ConstraintManager::sSetupVelocityConstraints(ioContext->mActiveConstraints+first,
+                    added,ioContext->mStepDeltaTime);
+                CalculateSolverSteps steps(mPhysicsSettings);
+                const BodyID *bodies=mBodyManager.GetActiveBodiesUnsafe(EBodyType::RigidBody);
+                for (uint32 k=prepared_bodies;k<body_count;++k)
+                    steps(mBodyManager.GetBody(bodies[k]).GetMotionProperties());
+                const float ratio=ioStep->mIsFirst? ioContext->mWarmStartImpulseRatio : 1.0f;
+                ConstraintManager::sWarmStartVelocityConstraints(ioContext->mActiveConstraints,
+                    indices,indices+added,ratio,steps);
+                steps.Finalize();
+                for (uint k=0;k<steps.GetNumVelocitySteps();++k)
+                    if (!ConstraintManager::sSolveVelocityConstraints(ioContext->mActiveConstraints,
+                        indices,indices+added,ioContext->mStepDeltaTime)) break;
+            }
+            prepared_bodies=body_count;
+        };
+
 		// We can collide with bodies that are not active, we track them here so we can activate them in one go at the end.
 		// This is also needed because we can't modify the active body array while we iterate it.
 		static constexpr int cBodiesBatch = 64;
@@ -2284,7 +2418,7 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 
 		for (uint i = 0; i < num_ccd_bodies; ++i)
 		{
-			const CCDBody *ccd_body = sorted_ccd_bodies[i];
+			CCDBody *ccd_body = sorted_ccd_bodies[i];
 			Body &body1 = mBodyManager.GetBody(ccd_body->mBodyID1);
 			MotionProperties *body_mp = body1.GetMotionProperties();
 
@@ -2295,7 +2429,13 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 
 				// Determine if the other body has a CCD body
 				CCDBody *ccd_body2 = sGetCCDBody(body2, ioStep);
-				if (ccd_body2 != nullptr)
+                const auto *mp2=body2.GetMotionPropertiesUnchecked();
+                bool shared1=body_mp->HasArticulatedVelocityOwner();
+                bool shared2=mp2!=nullptr && mp2->HasArticulatedVelocityOwner();
+                bool shared_pair=shared1 || shared2;
+                // A shared link is never stopped by its earlier cast. Do not
+                // cancel a different contact on the basis of native truncation.
+				if (ccd_body2 != nullptr && !shared2)
 				{
 					JPH_ASSERT(ccd_body2->mBodyID2 != ccd_body->mBodyID1, "If we collided with another body, that other body should have ignored collisions with us!");
 
@@ -2312,12 +2452,36 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 
 				// If the other body moved less than us before hitting something, we're not colliding with it so we again have triggered contact point add/persist callbacks by accident.
 				// We'll just move to the collision position anyway (as that's the last position we know is good), but we won't do any collision response.
-				if (ccd_body2 == nullptr || ccd_body2->mFraction >= ccd_body->mFraction)
+				if (ccd_body2 == nullptr || shared2 || ccd_body2->mFraction >= ccd_body->mFraction)
 				{
+                    // All discrete velocity/integration/query workers have joined.
+                    // Wake and prepare the complete constraint closure BEFORE any
+                    // response factors its tree. Do not move queried geometry.
+                    if (shared_world && body2.IsDynamic() && !body2.IsActive())
+                    {
+                        BodyID wake=body2.GetID();
+                        mBodyManager.ActivateBodies(&wake,1);
+                        prepare_late_constraints();
+                        // Activation can assign either endpoint to a tree. All
+                        // response geometry and native clamps below must use
+                        // the ownership that the closure has just published.
+                        shared1=body_mp->HasArticulatedVelocityOwner();
+                        shared2=mp2!=nullptr && mp2->HasArticulatedVelocityOwner();
+                        shared_pair=shared1 || shared2;
+                    }
+                    // Record acceptance, not prospective endpoint coordinates.
+                    // Later casts can still truncate a native endpoint; held
+                    // witnesses are published only after all endpoints settle.
+                    ccd_body->mHeldAccepted=shared_world && body2.IsRigidBody();
 					const ContactSettings &contact_settings = ccd_body->mContactSettings;
 
-					// Calculate contact point velocity for body 1
-					Vec3 r1_plus_u = Vec3(ccd_body->mContactPointOn2 - (ccd_body->mStartPosition + ccd_body->mFraction * ccd_body->mDeltaPosition));
+					// Each shared endpoint uses its own moved-pose witness and COM.
+                    // Native endpoints retain their hit-pose COM; native-only
+                    // pairs also retain Jolt's single witness.
+                    const RVec3 contact_com1=shared1? body1.GetCenterOfMassPosition()
+                        :ccd_body->mStartPosition+ccd_body->mFraction*ccd_body->mDeltaPosition;
+                    const RVec3 contact_point1=shared_pair? ccd_body->mContactPointOn1:ccd_body->mContactPointOn2;
+					Vec3 r1_plus_u = Vec3(contact_point1-contact_com1);
 					Vec3 v1 = body1.GetPointVelocityCOM(r1_plus_u);
 
 					// Calculate inverse mass for body 1
@@ -2325,9 +2489,8 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 
 					if (body2.IsRigidBody())
 					{
-						// Use body 2's COM at this hit, not its live pose (which can
-						// be either a published endpoint or an earlier resolved hit).
-						const RVec3 contact_com2 = ccd_body2 != nullptr
+						// Only shared endpoints use live articulation geometry.
+						const RVec3 contact_com2 = ccd_body2 != nullptr && !shared2
 							? ccd_body2->mStartPosition + ccd_body->mFraction * ccd_body2->mDeltaPosition
 							: body2.GetCenterOfMassPosition();
 						Vec3 r2 = Vec3(ccd_body->mContactPointOn2 - contact_com2);
@@ -2380,8 +2543,8 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 							}
 						}
 
-						// Clamp velocity of body 2
-						if (body2.IsDynamic())
+						// Shared caps belong to the single post-CCD tree finish.
+						if (body2.IsDynamic() && !shared2)
 						{
 							MotionProperties *body2_mp = body2.GetMotionProperties();
 							body2_mp->ClampLinearVelocity();
@@ -2439,9 +2602,12 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 						vtx2.mVelocity += delta_v2 * vtx2.mInvMass;
 					}
 
-					// Clamp velocity of body 1
-					body_mp->ClampLinearVelocity();
-					body_mp->ClampAngularVelocity();
+					// Never clamp one link independently of its shared tree.
+                    if (!shared1)
+                    {
+					    body_mp->ClampLinearVelocity();
+					    body_mp->ClampAngularVelocity();
+                    }
 
 					// Activate the 2nd body if it is not already active
 					if (body2.IsDynamic() && !body2.IsActive())
@@ -2477,10 +2643,21 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 				}
 			}
 
-			// Publish the resolved sweep endpoint, not another delta from a possibly
-			// already-published pose. Bounds still publish at the existing island boundary.
-			body1.AddPositionStep(Vec3(ccd_body->mStartPosition - body1.GetCenterOfMassPosition())
-				+ ccd_body->mDeltaPosition * ccd_body->mFractionPlusSlop);
+		}
+
+		// Keep every tree's live solve geometry immutable throughout the impulse
+		// pass. Publishing one link here used to make subsequent responses factor
+		// a mixture of resolved and prospective COMs. Relative casts already saved
+		// their start geometry; retire all endpoints only after every response.
+		for (uint i = 0; i < num_ccd_bodies; ++i)
+		{
+			const CCDBody *ccd_body = sorted_ccd_bodies[i];
+			Body &body1 = mBodyManager.GetBody(ccd_body->mBodyID1);
+			// Shared links retain the reference moved/rejoined pose. Only native
+            // bodies publish the resolved (possibly truncated) sweep endpoint.
+            if (!body1.GetMotionProperties()->HasArticulatedVelocityOwner())
+			    body1.AddPositionStep(Vec3(ccd_body->mStartPosition - body1.GetCenterOfMassPosition())
+				    + ccd_body->mDeltaPosition * ccd_body->mFractionPlusSlop);
 
 			// Every cast published temporary swept bounds. Restore exact resolved
 			// bounds now, including island bodies and bodies activated by CCD.
@@ -2493,6 +2670,30 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 			}
 		}
 
+        // All cancellation/truncation decisions and endpoint publications are
+        // complete. Only accepted hits may contribute persistent held geometry.
+        if (shared_world)
+            for (uint i=0;i<num_ccd_bodies;++i)
+            {
+                const CCDBody &cast=*sorted_ccd_bodies[i];
+                if (!cast.mHeldAccepted) continue;
+                const Body &a=mBodyManager.GetBody(cast.mBodyID1);
+                const Body &b=mBodyManager.GetBody(cast.mBodyID2);
+                const auto *ma=a.GetMotionPropertiesUnchecked();
+                const auto *mb=b.GetMotionPropertiesUnchecked();
+                if (!(ma && ma->HasArticulatedVelocityOwner())
+                    && !(mb && mb->HasArticulatedVelocityOwner())) continue;
+                ContactManifold held;
+                held.mBaseOffset=a.GetCenterOfMassPosition();
+                held.mWorldSpaceNormal=cast.mContactNormal;
+                held.mSubShapeID1=cast.mSubShapeID1;
+                held.mSubShapeID2=cast.mSubShapeID2;
+                held.mRelativeContactPointsOn1.push_back(cast.mHeldLocal1);
+                held.mRelativeContactPointsOn2.push_back(
+                    Vec3(b.GetCenterOfMassPosition()-held.mBaseOffset)+cast.mHeldLocal2);
+                MuscleTreeConstraint::RecordContactGeometry(a,b,held,false,true);
+            }
+
 		// Activate the requested bodies
 		if (num_bodies_to_activate > 0)
 			mBodyManager.ActivateBodies(bodies_to_activate, num_bodies_to_activate);
@@ -2502,6 +2703,13 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 			mBroadPhase->NotifyBodiesAABBChanged(bodies_to_update_bounds, num_bodies_to_update_bounds, false);
 	}
 
+    // Reference middle(): consume deferred motion and cap/damp only after all
+    // discrete AND CCD impulses. This boundary runs even when there are no casts.
+    // It owns every velocity write before any position worker is released.
+    if (mContactManager.HasVelocityResponseFactory())
+        for (uint32 k=0;k<ioStep->mNumActiveConstraints;++k)
+            ioContext->mActiveConstraints[k]->FinishVelocitySolve();
+
 	// Ensure we free the CCD bodies array now, will not call the destructor!
 	temp_allocator->Free(ioStep->mActiveBodyToCCDBody, ioStep->mNumActiveBodyToCCDBody * sizeof(int));
 	ioStep->mActiveBodyToCCDBody = nullptr;
@@ -2509,6 +2717,33 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 	temp_allocator->Free(ioStep->mCCDBodies, ioStep->mCCDBodiesCapacity * sizeof(CCDBody));
 	ioStep->mCCDBodies = nullptr;
 	ioStep->mCCDBodiesCapacity = 0;
+
+    if (mContactManager.HasVelocityResponseFactory())
+    {
+        const uint32 firstIsland=mIslandBuilder.GetNumIslands();
+        const uint32 activeBodies=mBodyManager.GetNumActiveBodies(EBodyType::RigidBody);
+        if (activeBodies>mIslandBuilder.GetNumActiveBodies())
+        {
+            mIslandBuilder.FinalizeLateIslands(mBodyManager.GetActiveBodiesUnsafe(EBodyType::RigidBody),
+                activeBodies,ioStep->mNumActiveConstraints,temp_allocator);
+            for (uint32 island=firstIsland;island<mIslandBuilder.GetNumIslands();++island)
+            {
+                uint32 *begin,*end;
+                mIslandBuilder.GetConstraintsInIsland(island,begin,end);
+                ConstraintManager::sSortConstraints(ioContext->mActiveConstraints,begin,end);
+                CalculateSolverSteps steps(mPhysicsSettings);
+                BodyID *bodies_begin,*bodies_end;
+                mIslandBuilder.GetBodiesInIsland(island,bodies_begin,bodies_end);
+                for (const BodyID *id=bodies_begin;id<bodies_end;++id)
+                    steps(mBodyManager.GetBody(*id).GetMotionProperties());
+                for (const uint32 *idx=begin;idx<end;++idx) steps(ioContext->mActiveConstraints[*idx]);
+                steps.Finalize();
+                mIslandBuilder.SetNumPositionSteps(island,steps.GetNumPositionSteps());
+            }
+        }
+        // The debug tagging job must not read island arrays during late publish.
+        ioStep->mBodySetIslandIndex.RemoveDependency();
+    }
 }
 
 void PhysicsSystem::JobContactRemovedCallbacks(const PhysicsUpdateContext::Step *ioStep)

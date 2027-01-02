@@ -51,12 +51,15 @@ public:
 	/// Determine the active constraints of a subset of the constraints
 	void					GetActiveConstraints(uint32 inStartConstraintIdx, uint32 inEndConstraintIdx, Constraint **outActiveConstraints, uint32 &outNumActiveConstraints) const;
 
-    // Called under the Update-wide constraint lock, after collision workers
-    // finish and before island finalization. Capacity is total constraints.
+    // Called under the Update-wide constraint lock before pose publication
+    // (prepareVelocity=false), or after collision workers join (default).
+    // Also used at serial CCD wake boundaries; those links are finalized into
+    // a separate active-body suffix, never appended to old finalized arrays.
+    // Capacity is total constraints.
     // membership has one byte per constraint and persists across suffix drains;
     // initialize it from the active prefix only on the first call.
     uint32                  AppendLateIslandConstraints(Constraint **active,uint32 count,
-        IslandBuilder &builder,BodyManager &bodies,uint8 *membership,bool initialize) const;
+        IslandBuilder &builder,BodyManager &bodies,uint8 *membership,bool initialize,bool prepareVelocity=true) const;
 
 	/// Link bodies to form islands
 	static void				sBuildIslands(Constraint **inActiveConstraints, uint32 inNumActiveConstraints, IslandBuilder &ioBuilder, BodyManager &inBodyManager);

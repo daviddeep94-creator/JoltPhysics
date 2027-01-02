@@ -5,6 +5,7 @@
 #include <Jolt/Jolt.h>
 
 #include <Jolt/Physics/Constraints/ContactConstraintManager.h>
+#include <Jolt/Physics/Constraints/MuscleTreeConstraint.h>
 #include <Jolt/Physics/Collision/Shape/TireShape.h>
 #include <Jolt/Physics/Collision/Shape/VoxelShape.h>
 #include <Jolt/Physics/Collision/Shape/CylinderShape.h>
@@ -968,6 +969,8 @@ void ContactConstraintManager::GetContactsFromCache(ContactAllocator &ioContactA
 	// Calculate value for restitution correction
 	Vec3 gravity_dt = mUpdateContext->mPhysicsSystem->GetGravity() * delta_time;
 
+	MuscleTreeConstraint::RecordContactPair(*body1, *body2);
+
 	// Copy manifolds
 	uint32 output_handle = ManifoldMap::cInvalidHandle;
 	uint32 input_handle = input_cbp.mFirstCachedManifold;
@@ -1002,8 +1005,13 @@ void ContactConstraintManager::GetContactsFromCache(ContactAllocator &ioContactA
 		// Calculate world space contact normal
 		Vec3 world_space_normal = transform_body2.Multiply3x3(Vec3::sLoadFloat3Unsafe(output_cm->mContactNormal)).Normalized();
 
-		// Call contact listener to update settings
-		if (mContactListener != nullptr)
+		// Rebuild geometry for the shared held consumer even without a listener.
+		// Ordinary pairs retain the native listener-only path.
+		const bool shared_geometry = (body1->GetMotionPropertiesUnchecked() != nullptr
+			&& body1->GetMotionPropertiesUnchecked()->HasArticulatedVelocityOwner())
+			|| (body2->GetMotionPropertiesUnchecked() != nullptr
+			&& body2->GetMotionPropertiesUnchecked()->HasArticulatedVelocityOwner());
+		if (mContactListener != nullptr || shared_geometry)
 		{
 			// Convert constraint to manifold structure for callback
 			ContactManifold manifold;
@@ -1025,7 +1033,10 @@ void ContactConstraintManager::GetContactsFromCache(ContactAllocator &ioContactA
 			manifold.mPenetrationDepth = penetration_depth; // We don't have the penetration depth anymore, estimate it
 
 			// Notify callback
-			mContactListener->OnContactPersisted(*body1, *body2, manifold, settings);
+			if (mContactListener != nullptr)
+				mContactListener->OnContactPersisted(*body1, *body2, manifold, settings);
+			if (shared_geometry)
+				MuscleTreeConstraint::RecordContactGeometry(*body1, *body2, manifold, settings.mIsSensor);
 		}
 
 		JPH_ASSERT(settings.mIsSensor || !(body1->IsSensor() || body2->IsSensor()), "Sensors cannot be converted into regular bodies by a contact callback!");
@@ -1115,6 +1126,8 @@ ContactConstraintManager::BodyPairHandle ContactConstraintManager::AddBodyPair(C
 		body2 = &inBody1;
 	}
 
+	MuscleTreeConstraint::RecordContactPair(*body1, *body2);
+
 	// Add an entry
 	BodyPair body_pair_key(body1->GetID(), body2->GetID());
 	uint64 body_pair_hash = body_pair_key.GetHash();
@@ -1200,6 +1213,10 @@ bool ContactConstraintManager::TemplatedAddContactConstraint(ContactAllocator &i
 		ccp_start = nullptr;
 		ccp_end = nullptr;
 	}
+
+	// Geometric acceptance precedes solver/sensor mass allocation. The held
+	// consumer itself excludes sensors; lambda and capacity are not evidence.
+	MuscleTreeConstraint::RecordContactGeometry(inBody1, inBody2, inManifold, settings.mIsSensor);
 
 	// Get inverse transform for body 1
 	RMat44 inverse_transform_body1 = inBody1.GetInverseCenterOfMassTransform();

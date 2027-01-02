@@ -46,7 +46,12 @@ public:
 	void					Finalize(const BodyID *inActiveBodies, uint32 inNumActiveBodies, uint32 inNumContacts, TempAllocator *inTempAllocator);
 
 	/// Get the amount of islands formed
-	uint32					GetNumIslands() const							{ return mNumIslands; }
+	uint32					GetNumIslands() const							{ return mNumIslands + (mLateIslands != nullptr? mLateIslands->mNumIslands : 0); }
+    uint32                  GetNumActiveBodies() const { return mNumActiveBodies; }
+    // CCD runs after the original islands finished velocity solving. Its newly
+    // active suffix has no discrete constraints crossing into that prefix.
+    void                    FinalizeLateIslands(const BodyID *bodies, uint32 count,
+                                uint32 constraintCount, TempAllocator *allocator);
 
 	/// Get iterator for a particular island, return false if there are no constraints
 	void					GetBodiesInIsland(uint32 inIslandIndex, BodyID *&outBodiesBegin, BodyID *&outBodiesEnd) const;
@@ -54,8 +59,16 @@ public:
 	bool					GetContactsInIsland(uint32 inIslandIndex, uint32 *&outContactsBegin, uint32 *&outContactsEnd) const;
 
 	/// The number of position iterations for each island
-	void					SetNumPositionSteps(uint32 inIslandIndex, uint inNumPositionSteps)	{ JPH_ASSERT(inIslandIndex < mNumIslands); JPH_ASSERT(inNumPositionSteps < 256); mNumPositionSteps[inIslandIndex] = uint8(inNumPositionSteps); }
-	uint					GetNumPositionSteps(uint32 inIslandIndex) const						{ JPH_ASSERT(inIslandIndex < mNumIslands); return mNumPositionSteps[inIslandIndex]; }
+	void					SetNumPositionSteps(uint32 inIslandIndex, uint inNumPositionSteps)
+    {
+        JPH_ASSERT(inNumPositionSteps < 256);
+        if (inIslandIndex >= mNumIslands) mLateIslands->SetNumPositionSteps(inIslandIndex-mNumIslands,inNumPositionSteps);
+        else mNumPositionSteps[inIslandIndex] = uint8(inNumPositionSteps);
+    }
+	uint					GetNumPositionSteps(uint32 inIslandIndex) const
+    {
+        return inIslandIndex >= mNumIslands? mLateIslands->GetNumPositionSteps(inIslandIndex-mNumIslands) : mNumPositionSteps[inIslandIndex];
+    }
 
 #ifdef JPH_TRACK_SIMULATION_STATS
 	struct IslandStats
@@ -69,7 +82,7 @@ public:
 	};
 
 	/// Tracks simulation stats per island
-	IslandStats &			GetIslandStats(uint32 inIslandIndex)								{ return mIslandStats[inIslandIndex]; }
+	IslandStats &			GetIslandStats(uint32 inIslandIndex) { return inIslandIndex >= mNumIslands? mLateIslands->GetIslandStats(inIslandIndex-mNumIslands) : mIslandStats[inIslandIndex]; }
 #endif
 
 	/// After you're done calling the three functions above, call this function to free associated data
@@ -99,6 +112,8 @@ private:
 		atomic<uint32>		mLinkedTo;										///< An index in mBodyLinks pointing to another body in this island with a lower index than this body
 		uint32				mIslandIndex;									///< The island index of this body (filled in during Finalize)
 	};
+
+    IslandBuilder *         mLateIslands = nullptr;
 
 	// Intermediate data
 	BodyLink *				mBodyLinks = nullptr;							///< Maps bodies to the first body in the island

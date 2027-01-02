@@ -23,7 +23,8 @@ public:
     DeliriumJointConstraint(Body &parent, Body &child, const TwoBodyConstraintSettings &settings,
         TwoBodyConstraint &attachment)
         : TwoBodyConstraint(parent, child, settings), mAttachment(&attachment),
-          mDamping(0), mLower(0), mUpper(0), mSharedTreeConnector(true) { }
+          mDamping(0), mLower(0), mUpper(0),
+          mBall(attachment.GetSubType()==EConstraintSubType::SwingTwist), mSharedTreeConnector(true) { }
 
     DeliriumJointConstraint(Body &parent, Body &child, const HingeConstraintSettings &settings,
         MuscleTreeConstraint &evaluator, float globalDamping)
@@ -135,8 +136,8 @@ public:
             mApplied=true;
         }
     }
-    Mat44 GetConstraintToBody1Matrix() const override { return mBall ? Mat44::sTranslation(mParentAnchor) : mAttachment->GetConstraintToBody1Matrix(); }
-    Mat44 GetConstraintToBody2Matrix() const override { return mBall ? Mat44::sTranslation(mChildAnchor) : mAttachment->GetConstraintToBody2Matrix(); }
+    Mat44 GetConstraintToBody1Matrix() const override { return mAttachment != nullptr ? mAttachment->GetConstraintToBody1Matrix() : Mat44::sTranslation(mParentAnchor); }
+    Mat44 GetConstraintToBody2Matrix() const override { return mAttachment != nullptr ? mAttachment->GetConstraintToBody2Matrix() : Mat44::sTranslation(mChildAnchor); }
     Ref<ConstraintSettings> GetConstraintSettings() const override { return nullptr; }
     const VxlMuscle::ArticulationDriveResult &GetLastResult() const { return mResult; }
     bool IsSharedTreeConnector() const { return mSharedTreeConnector && mAttachment != nullptr; }
@@ -153,9 +154,28 @@ public:
             || !tree.MatchesJoint(parentIndex,childIndex,ball)
             || tree.GetBodyIndex(mBody1->GetID())!=parentIndex
             || tree.GetBodyIndex(mBody2->GetID())!=childIndex) return false;
-        const Vec3 pa=mAttachment->GetConstraintToBody1Matrix().GetTranslation();
-        const Vec3 ca=mAttachment->GetConstraintToBody2Matrix().GetTranslation();
-        if (!tree.ConfigureReferenceJoint(parentIndex,childIndex,pa,ca,mLower,mUpper,mBallLimits)) return false;
+        const Mat44 pm=mAttachment->GetConstraintToBody1Matrix();
+        const Mat44 cm=mAttachment->GetConstraintToBody2Matrix();
+        // Reference columns are (lean, twist x lean, twist).
+        // Jolt ball columns are (twist, plane x twist, plane), while
+        // hinge columns are (hinge, normal, hinge x normal).
+        const auto reference_frame=[&](const Mat44 &m) -> VxlMuscle::Frame {
+            const auto v=[](Vec3Arg a) -> VxlMuscle::Vector { return {a.GetX(),a.GetY(),a.GetZ()}; };
+            return mBall ? VxlMuscle::Frame{v(m.GetAxisZ()),v(-m.GetAxisY()),v(m.GetAxisX())}
+                : VxlMuscle::Frame{v(m.GetAxisY()),v(m.GetAxisZ()),v(m.GetAxisX())};
+        };
+        auto pf=reference_frame(pm),cf=reference_frame(cm);
+        if (mBall)
+        {
+            // Shift child frame, not the cone axes: twist becomes angle-mid.
+            const float mid=.5f*mLower+.5f*mUpper;
+            const float cs=std::cos(mid),sn=std::sin(mid);
+            const auto x=cf[0],y=cf[1];
+            for (size_t a=0;a<3;++a)
+            { cf[0][a]=cs*x[a]-sn*y[a]; cf[1][a]=sn*x[a]+cs*y[a]; }
+        }
+        if (!tree.ConfigureReferenceJoint(parentIndex,childIndex,pm.GetTranslation(),cm.GetTranslation(),
+            pf,cf,mLower,mUpper,mBallLimits)) return false;
         mSharedEvaluator=&tree; mTreeParentIndex=parentIndex; mTreeChildIndex=childIndex;
         return true;
     }

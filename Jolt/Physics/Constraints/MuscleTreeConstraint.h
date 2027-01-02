@@ -3,6 +3,7 @@
 #include <Jolt/Physics/Constraints/Constraint.h>
 #include <Jolt/Physics/Body/BodyID.h>
 #include "MuscleArticulation.h"
+#include <mutex>
 
 JPH_NAMESPACE_BEGIN
 class PhysicsSystem;
@@ -93,6 +94,18 @@ public:
     // Snapshot/evaluate once before Jolt warm-start can alter velocities.
     bool PrepareSharedDrive(float inDeltaTime) noexcept;
     void ReleaseVelocityOwnership() noexcept;
+    // Native discrete/cache geometry, or accepted CCD geometry after endpoint
+    // publication. No solver lambda is used as held evidence. Worker-safe.
+    static void RecordContactGeometry(const Body &a, const Body &b,
+        const class ContactManifold &manifold, bool sensor, bool continuous=false) noexcept;
+    static void RecordContactRejection(const Body &a, const Body &b,
+        const class SubShapeID &partA, const class SubShapeID &partB, bool rejectPair) noexcept;
+    // Native hierarchy filter rejection: expand only existing held descendants,
+    // never reinterpret a rejected branch as a geometrically accepted contact.
+    static void RecordShapeFilterRejection(const Body &a, const class Shape *shapeA, const class SubShapeID &partA,
+        const Body &b, const class Shape *shapeB, const class SubShapeID &partB) noexcept;
+    static void RecordContactPair(const Body &a, const Body &b) noexcept;
+
     // Exclusive post-Update completion. Velocity cap/damping and positional
     // pushes have already run on the complete island; never run them twice.
     bool FinishSharedStep() noexcept;
@@ -110,7 +123,8 @@ public:
     // Reference connector topology, in body COM-local coordinates. Configured
     // by connector binding, never inferred from a drifting post-step pose.
     bool ConfigureReferenceJoint(size_t parent, size_t child, Vec3Arg parentAnchor,
-        Vec3Arg childAnchor, float lower, float upper, Vec3Arg ballLimits) noexcept;
+        Vec3Arg childAnchor, const VxlMuscle::Frame &parentFrame, const VxlMuscle::Frame &childFrame,
+        float lower, float upper, Vec3Arg ballLimits) noexcept;
     void ClearReferenceJoint(size_t child) noexcept;
     bool QueueExternalImpulse(size_t body, Vec3Arg linear, Vec3Arg angular) noexcept;
     bool RejoinReferenceTree() noexcept;
@@ -123,7 +137,7 @@ public:
     size_t GetBodyCount() const { return mBodies.size(); }
     BodyID GetBodyID(size_t index) const { return mBodies.at(index); }
     size_t GetRootIndex() const { return mRoot; }
-    bool IsSharedStepPrepared() const { return mPostIntegrationDrive && (mPostStage==2 || mPostStage==4 || mPostStage==5); }
+    bool IsSharedStepPrepared() const { return mPostIntegrationDrive && (mPostStage==1 || mPostStage==2 || mPostStage==4 || mPostStage==5); }
     bool IsSharedPositionPrepared() const { return mPostIntegrationDrive && mPostStage==6; }
     size_t GetBodyIndex(const BodyID &inID) const;
     bool MatchesJoint(size_t parent, size_t child, bool ball) const
@@ -144,7 +158,7 @@ private:
     void ValidateConfiguration() const;
     void Snapshot(std::vector<VxlMuscle::ArticulationLink> &outLinks,
         std::vector<VxlMuscle::ArticulationJoint> &outJoints,
-        std::vector<VxlMuscle::ArticulationDrive> &ioDrives) const;
+        std::vector<VxlMuscle::ArticulationDrive> &ioDrives, bool heldSolvePose=false) const;
     bool Consume() noexcept;
     void ConsumePendingImpulses();
     bool ApplyPreparedFreeMotion() noexcept;
@@ -157,11 +171,43 @@ private:
         bool softActive;
         uint32 slot; // Stable hinge/swing=0, transverse=1, twist=2 identity.
     };
-    void CollectReferenceLimitRows(std::vector<ReferenceLimitRow> &rows) const;
-    void PrepareReferenceLimits(const VxlMuscle::MuscleArticulation &tree,
-        const std::vector<VxlMuscle::ArticulationLink> &links,
+    struct HeldPoint
+    {
+        Vec3 local, ground, normal;
+        float gap;
+        uint16 age=0;
+    };
+    struct HeldManifold
+    {
+        BodyID own, other;
+        uint32 ownPart=0, otherPart=0;
+        uint64 ownRevision=0, otherRevision=0;
+        std::vector<HeldPoint> points;
+    };
+    struct HeldCandidate
+    {
+        BodyID own, other;
+        uint32 ownPart, otherPart;
+        HeldPoint point;
+        bool sensor=false; // Listener decision retires this identity's old held points.
+        uint8 rejection=0; // 1: retire identity history; 2: reject the complete body pair.
+    };
+    std::mutex mHeldInputMutex;
+    bool mHeldInputOpen=false; // Protected by the input mutex; derived from replay stage.
+    std::vector<HeldCandidate> mHeldInput;
+    std::vector<std::pair<BodyID,BodyID>> mHeldPairs;
+    std::vector<HeldManifold> mHeld, mHeldScratch;
+    std::vector<uint8> mTouched;
+    bool mHeldPoseValid=false; // GTA4: idle fingerprint, then setup geometry until CCD finish.
+    uint64 mHeldListenerIdentity=0, mHeldFilterIdentity=0;
+    uint64 mHeldCollisionConfigurationRevision=0; // Configuration identity, never dereferenced.
+    void ClearHeldGeometry() noexcept;
+    void CommitHeldGeometry(bool continuous=false);
+    void CollectReferenceLimitRows(std::vector<ReferenceLimitRow> &rows, bool hard, bool heldSolvePose=false) const;
+    void PrepareReferenceSoftLimits(const VxlMuscle::MuscleArticulation &tree,
         std::vector<VxlMuscle::ArticulationWrench> &rates);
-    void CollectReferenceJointRows(size_t k, std::vector<ReferenceLimitRow> &rows) const;
+    void PrepareReferenceHardLimits(bool append=false);
+    void CollectReferenceJointRows(size_t k, std::vector<ReferenceLimitRow> &rows, bool hard, bool heldSolvePose=false) const;
     bool SolveSharedLimitPositions();
     void RejoinStagedTree();
     // Build only: no body/broadphase writes and no free-load consumption. The
@@ -179,13 +225,13 @@ private:
         float scale,allowance,inverseMass,lambda=0;
         std::vector<VxlMuscle::ArticulationVelocity> response;
     };
+    // Unloaded moved-pose spins survive contact discovery until hard-row setup.
+    std::vector<Vec3> mLimitBaseAngular, mLimitFreeAngular;
     std::vector<LimitVelocityRow> mLimitVelocityRows;
     struct LimitPositionRow
     {
-        size_t parent,child;
-        Vec3 axis;
-        float scale,error,inverseMass,lambda=0;
-        std::vector<VxlMuscle::ArticulationVelocity> response;
+        // Same fixed-pose row/order as mLimitVelocityRows; reuse its response.
+        float error,lambda=0;
     };
     std::vector<LimitPositionRow> mLimitPositionRows;
     PhysicsSystem &mSystem;
@@ -205,8 +251,6 @@ private:
     // iterations and before cap/damp. Includes removal of the qd0 root offset,
     // never removal/replay of native contact impulses. In-flight replay state.
     std::vector<VxlMuscle::ArticulationVelocity> mDeferredVelocity;
-    // Post-move/rejoin angular sample, before loads or native solver impulses.
-    std::vector<Vec3> mLimitOldRelative;
     // Fixed-pose row aggregates remain displacements, including after publication.
     // Cap/damp and angular-velocity conversion never change their units/content.
     std::vector<Vec3> mLimitPositionPush, mLimitRotationPush;

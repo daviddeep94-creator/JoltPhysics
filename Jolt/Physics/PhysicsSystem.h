@@ -64,7 +64,7 @@ public:
 
 	/// Listener that is notified whenever a contact point between two bodies is added/updated/removed.
 	/// You can't change contact listener during PhysicsSystem::Update but it can be changed at any other time.
-	void						SetContactListener(ContactListener *inListener)				{ mContactManager.SetContactListener(inListener); }
+	void						SetContactListener(ContactListener *inListener)				{ mContactManager.SetContactListener(inListener); ++mHeldCollisionConfigurationRevision; }
 	ContactListener *			GetContactListener() const									{ return mContactManager.GetContactListener(); }
 
     void SetContactVelocityResponseFactory(ContactConstraintManager::VelocityResponseFactory factory, void *user)
@@ -91,7 +91,11 @@ public:
 	/// to exclude the high detail collision model when simulating and exclude the low detail collision model when casting rays. Note that in this case
 	/// you would need to pass the inverse of inShapeFilter to the CastRay function. Pass a nullptr to disable the shape filter.
 	/// The PhysicsSystem does not own the ShapeFilter, make sure it stays alive during the lifetime of the PhysicsSystem.
-	void						SetSimShapeFilter(const SimShapeFilter *inShapeFilter)		{ mSimShapeFilter = inShapeFilter; }
+	void						SetSimShapeFilter(const SimShapeFilter *inShapeFilter)		{ mSimShapeFilter = inShapeFilter; ++mHeldCollisionConfigurationRevision; }
+
+	/// Held geometry configuration epoch, changed even when reinstalling the same object.
+	/// Reinstall a mutated listener/filter between Updates to retire its old held history.
+	uint64 GetHeldCollisionConfigurationRevision() const { return mHeldCollisionConfigurationRevision; }
 	const SimShapeFilter *		GetSimShapeFilter() const									{ return mSimShapeFilter; }
 
 	/// Advanced use only: This function is similar to CollisionDispatch::sCollideShapeVsShape but only used to collide bodies during simulation.
@@ -362,6 +366,7 @@ private:
 
 	/// The shape filter that is used to filter out sub shapes during simulation
 	const SimShapeFilter *		mSimShapeFilter = nullptr;
+	uint64						mHeldCollisionConfigurationRevision = 0;
 
 	/// The collision function that is used to collide two shapes during simulation
 	SimCollideBodyVsBody		mSimCollideBodyVsBody = &sDefaultSimCollideBodyVsBody;

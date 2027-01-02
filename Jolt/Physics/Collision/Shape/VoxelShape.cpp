@@ -4399,7 +4399,14 @@ void VoxelShape::sCollideConvexVsVoxel(const Shape *inShape1, const Shape *inSha
 				{
 					// 一根拉伸盒覆盖整段：局部 Y 轴对齐到游程方向，中心落在游程中点
 					const BoxShape *stretched_box = sGetUnitStretchedBox(inRunLength);
-					Mat44 box_transform = Mat44::sRotationTranslation(Quat::sFromTo(Vec3::sAxisY(), inRunAxis), inRunCenter);
+					// Preserve the voxel cross-section orientation, not just the run axis.
+					// Local Y is the long axis: X -> -grid Y, Y -> grid X, Z -> grid Z.
+					// A shortest-arc Y-to-run rotation loses roll and expands tilted runs
+					// outside their source cells (false stand-up/ground penetrations).
+					Mat44 box_transform = inFirstCellTransform;
+					box_transform.SetAxisX(-inFirstCellTransform.GetAxisY());
+					box_transform.SetAxisY(inFirstCellTransform.GetAxisX());
+					box_transform.SetTranslation(inRunCenter);
 					CollisionDispatch::sCollideShapeVsShape(inShape1, stretched_box, inScale1, box_scale, inCenterOfMassTransform1, box_transform, inSubShapeIDCreator1, cell_id, inCollideShapeSettings, out_collector, inShapeFilter);
 				}
 			});
@@ -4566,7 +4573,11 @@ void VoxelShape::sCollideVoxelVsVoxel(const Shape *inShape1, const Shape *inShap
 				{
 					// 一根拉伸盒覆盖整段：局部 Y 轴对齐到游程方向，中心落在游程中点
 					const BoxShape *stretched_box = sGetUnitStretchedBox(inRunLength);
-					Mat44 box_transform = Mat44::sRotationTranslation(Quat::sFromTo(Vec3::sAxisY(), inRunAxis), inRunCenter);
+					// Same complete voxel basis as the reversed convex/voxel branch.
+					Mat44 box_transform = inFirstCellTransform;
+					box_transform.SetAxisX(-inFirstCellTransform.GetAxisY());
+					box_transform.SetAxisY(inFirstCellTransform.GetAxisX());
+					box_transform.SetTranslation(inRunCenter);
 					CollisionDispatch::sCollideShapeVsShape(stretched_box, inShape2, box_scale, inScale2, box_transform, inCenterOfMassTransform2, cell_id, inSubShapeIDCreator2, inCollideShapeSettings, out_collector, inShapeFilter);
 				}
 			});

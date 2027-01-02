@@ -135,9 +135,10 @@ const PhysicsMaterial *CompoundShape::GetMaterial(const SubShapeID &inSubShapeID
 
 const Shape *CompoundShape::GetLeafShape(const SubShapeID &inSubShapeID, SubShapeID &outRemainder) const
 {
-	// Decode sub shape index
+	// Cached IDs may outlive a child. Decode before validating, without the
+	// assertion used by callers that require a currently valid child index.
 	SubShapeID remainder;
-	uint32 index = GetSubShapeIndexFromID(inSubShapeID, remainder);
+	uint32 index = inSubShapeID.PopID(GetSubShapeIDBits(), remainder);
 	if (index >= mSubShapes.size())
 	{
 		// No longer valid index

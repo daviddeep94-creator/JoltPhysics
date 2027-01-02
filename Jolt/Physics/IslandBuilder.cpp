@@ -391,8 +391,48 @@ void IslandBuilder::Finalize(const BodyID *inActiveBodies, uint32 inNumActiveBod
 #endif
 }
 
+void IslandBuilder::FinalizeLateIslands(const BodyID *bodies, uint32 count,
+    uint32 constraintCount, TempAllocator *allocator)
+{
+    JPH_ASSERT(mLateIslands == nullptr && count > mNumActiveBodies);
+    const uint32 firstBody=mNumActiveBodies;
+    const uint32 lateBodies=count-firstBody;
+    const uint32 lateConstraints=constraintCount-mNumConstraints;
+    mLateIslands=new IslandBuilder;
+    mLateIslands->Init(lateBodies);
+    mLateIslands->PrepareNonContactConstraints(lateConstraints,allocator);
+    mLateIslands->PrepareContactConstraints(0,allocator);
+    // The finalized prefix reached a fixed point over TwoBodyConstraint and
+    // MuscleTreeConstraint activation. A newly active constraint therefore has
+    // no dynamic endpoint in that prefix. Contact callbacks are read-only;
+    // continuous impulses are serial and create no position constraint links.
+    // BuildIslands wrote global active indices. Rebase ONLY the new suffix;
+    // the original finalized arrays and their iteration counts stay untouched.
+    for (uint32 i=firstBody;i<count;++i)
+    {
+        const uint32 linked=mBodyLinks[i].mLinkedTo.load(memory_order_relaxed);
+        JPH_ASSERT(linked>=firstBody);
+        mLateIslands->mBodyLinks[i-firstBody].mLinkedTo.store(linked-firstBody,memory_order_relaxed);
+        mBodyLinks[i].mLinkedTo.store(i,memory_order_relaxed);
+    }
+    for (uint32 i=0;i<lateConstraints;++i)
+    {
+        const uint32 body=mConstraintLinks[mNumConstraints+i];
+        JPH_ASSERT(body>=firstBody && body<count);
+        mLateIslands->mConstraintLinks[i]=body-firstBody;
+    }
+    mLateIslands->Finalize(bodies+firstBody,lateBodies,0,allocator);
+    for (uint32 i=0;i<lateConstraints;++i)
+        mLateIslands->mConstraintIslands[i]+=mNumConstraints;
+}
+
 void IslandBuilder::GetBodiesInIsland(uint32 inIslandIndex, BodyID *&outBodiesBegin, BodyID *&outBodiesEnd) const
 {
+    if (inIslandIndex>=mNumIslands)
+    {
+        mLateIslands->GetBodiesInIsland(inIslandIndex-mNumIslands,outBodiesBegin,outBodiesEnd);
+        return;
+    }
 	JPH_ASSERT(inIslandIndex < mNumIslands);
 	uint32 sorted_index = mIslandsSorted != nullptr? mIslandsSorted[inIslandIndex] : inIslandIndex;
 	outBodiesBegin = sorted_index > 0? mBodyIslands + mBodyIslandEnds[sorted_index - 1] : mBodyIslands;
@@ -401,6 +441,8 @@ void IslandBuilder::GetBodiesInIsland(uint32 inIslandIndex, BodyID *&outBodiesBe
 
 bool IslandBuilder::GetConstraintsInIsland(uint32 inIslandIndex, uint32 *&outConstraintsBegin, uint32 *&outConstraintsEnd) const
 {
+    if (inIslandIndex>=mNumIslands)
+        return mLateIslands->GetConstraintsInIsland(inIslandIndex-mNumIslands,outConstraintsBegin,outConstraintsEnd);
 	JPH_ASSERT(inIslandIndex < mNumIslands);
 	if (mNumConstraints == 0)
 	{
@@ -419,6 +461,8 @@ bool IslandBuilder::GetConstraintsInIsland(uint32 inIslandIndex, uint32 *&outCon
 
 bool IslandBuilder::GetContactsInIsland(uint32 inIslandIndex, uint32 *&outContactsBegin, uint32 *&outContactsEnd) const
 {
+    if (inIslandIndex>=mNumIslands)
+        return mLateIslands->GetContactsInIsland(inIslandIndex-mNumIslands,outContactsBegin,outContactsEnd);
 	JPH_ASSERT(inIslandIndex < mNumIslands);
 	if (mNumContacts == 0)
 	{
@@ -438,6 +482,12 @@ bool IslandBuilder::GetContactsInIsland(uint32 inIslandIndex, uint32 *&outContac
 void IslandBuilder::ResetIslands(TempAllocator *inTempAllocator)
 {
 	JPH_PROFILE_FUNCTION();
+    if (mLateIslands != nullptr)
+    {
+        mLateIslands->ResetIslands(inTempAllocator);
+        delete mLateIslands;
+        mLateIslands=nullptr;
+    }
 
 #ifdef JPH_TRACK_SIMULATION_STATS
 	inTempAllocator->Free(mIslandStats, mNumIslands * sizeof(IslandStats));

@@ -77,6 +77,10 @@ void MotionProperties::SaveState(StateRecorder &inStream) const
 
 void MotionProperties::RestoreState(StateRecorder &inStream)
 {
+	// Update-local ownership and sweep references are not replay state.
+	// Clear before reading, including truncated streams and body-only restores.
+	SetArticulatedVelocityOwner(nullptr);
+	ClearArticulatedPose();
 	inStream.Read(mLinearVelocity);
 	inStream.Read(mAngularVelocity);
 	inStream.Read(mForce);

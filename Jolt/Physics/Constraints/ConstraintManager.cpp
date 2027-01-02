@@ -93,7 +93,7 @@ void ConstraintManager::GetActiveConstraints(uint32 inStartConstraintIdx, uint32
 }
 
 uint32 ConstraintManager::AppendLateIslandConstraints(Constraint **active,uint32 count,
-    IslandBuilder &builder,BodyManager &bodies,uint8 *membership,bool initialize) const
+    IslandBuilder &builder,BodyManager &bodies,uint8 *membership,bool initialize,bool prepareVelocity) const
 {
     if (initialize)
     {
@@ -122,7 +122,8 @@ uint32 ConstraintManager::AppendLateIslandConstraints(Constraint **active,uint32
     // Install newly activated shared free velocities before collision discovery.
     // Ordinary setup waits until ALL collision/activation suffixes are drained:
     // a later suffix can wake a tree attached to an already-active constraint.
-    for (uint32 i=first_added;i<count;++i) active[i]->PrepareVelocitySolve();
+    if (prepareVelocity)
+        for (uint32 i=first_added;i<count;++i) active[i]->PrepareVelocitySolve();
     return count;
 }
 

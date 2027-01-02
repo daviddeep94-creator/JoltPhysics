@@ -187,7 +187,8 @@ public:
     virtual void                PrepareVelocitySolve() { }
     // Prepared sleeping articulations may join after collision activation.
     virtual bool                NeedsLateIslandJoin() const { return false; }
-    // Complete-island velocity finalization, before integration reads velocities.
+    // Serial post-CCD boundary after all discrete/continuous velocity responses,
+    // before any position worker. Shared trees consume deferred motion/cap/damp here.
     virtual void                FinishVelocitySolve() { }
     // Geometry-only boundaries around the native position iterations.
     virtual void                PreparePositionSolve() { }

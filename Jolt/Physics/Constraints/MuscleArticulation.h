@@ -225,6 +225,8 @@ struct ArticulationDriveParameters
 struct ArticulationDriveResult
 {
     std::vector<Vector> jointTorque;
+    // NaN denotes no authored hinge sample (reference hinge_b == None).
+    std::vector<float> hingeSpeed;
     std::vector<ArticulationVelocity> delta; // COM velocity increments, not velocities
 };
 
@@ -597,6 +599,7 @@ public:
         for (const auto &w:worldSpin) Finite(w);
         ArticulationDriveResult result;
         result.jointTorque.resize(Size()); result.delta.resize(Size());
+        result.hingeSpeed.assign(Size(),std::numeric_limits<float>::quiet_NaN());
         std::vector<ArticulationWrench> load(Size());
         std::unique_ptr<Lazy> lazy;
         if (p.useRdr2Lazy && p.authoredDriveCount!=0)
@@ -636,8 +639,9 @@ public:
                 const float damping=2.f*drive.damping*drive.strength;
                 const float denominator=1.f+dt*damping+dt*dt*stiffness;
                 RequireFinite(stiffness); RequireFinite(damping); RequireFinite(denominator);
-                const Vector acceleration=Scale(Sub(Scale(drive.quaternionError,stiffness),
-                    Scale(relative,damping+dt*stiffness)),1.f/denominator);
+                Vector acceleration=Sub(Scale(drive.quaternionError,stiffness),
+                    Scale(relative,damping+dt*stiffness));
+                for (float &component:acceleration) component/=denominator;
                 Finite(acceleration);
                 const float length=std::sqrt(Dot(acceleration,acceleration));
                 RequireFinite(length);
@@ -660,13 +664,22 @@ public:
             const Frame parent=worldFrame(j.parent,drive.parentLocalFrame),child=worldFrame(k,drive.childLocalFrame);
             const Vector childSpin=lazy ? lazy->Spin(k,worldSpin[k]):worldSpin[k];
             const Vector parentSpin=lazy ? lazy->Spin(j.parent,worldSpin[j.parent]):worldSpin[j.parent];
-            const Vector spin=Sub(childSpin,parentSpin);
+            const auto dotZYX=[](const Vector &a,const Vector &b) {
+                return std::fma(a[0],b[0],std::fma(a[1],b[1],a[2]*b[2]));
+            };
+            const auto dotYZX=[](const Vector &a,const Vector &b) {
+                return std::fma(a[0],b[0],std::fma(a[2],b[2],a[1]*b[1]));
+            };
+            const auto speedZYX=[&](const Vector &axis) {
+                return dotZYX(childSpin,axis)-dotZYX(parentSpin,axis);
+            };
             const auto held=[&](float acceleration,float speed,float at,float target) {
-                const double next=(double(acceleration)*dt+speed)*dt+at;
-                if (!(std::abs(acceleration)>p.crossingThreshold && (next-target)*(double(at)-target)<0))
+                RequireFinite(acceleration);
+                const float next=std::fma(std::fma(acceleration,dt,speed),dt,at);
+                if (!(std::abs(acceleration)>p.crossingThreshold && !((next-target)*(at-target)>=0.f)))
                     return acceleration;
                 if (!lazy) return 0.f;
-                const float landed=CheckedFloat(double(acceleration)-(next-target)/(double(dt)*dt));
+                const float landed=acceleration-(next-target)/(dt*dt);
                 return acceleration*landed<0 ? 0.f:landed;
             };
             Vector torque{};
@@ -674,17 +687,23 @@ public:
             {
                 if (Dot(child[2],j.worldAxis)<.999f)
                     throw std::invalid_argument("Muscle frame and articulation hinge axes disagree");
-                const float at=HingeAngle(parent,child),speed=Dot(spin,child[2]);
-                const float acceleration=held(CheckedFloat(double(drive.target[0]-at)*drive.strength-double(speed)*drive.damping),speed,at,drive.target[0]);
-                const float response=Dot(child[2],Answer(k,child[2]));
+                const float at=HingeAngle(parent,child);
+                const float speed=dotYZX(childSpin,child[2])-dotYZX(parentSpin,child[2]);
+                result.hingeSpeed[k]=speed;
+                const float acceleration=held((0.f-speed)*drive.damping+(drive.target[0]-at)*drive.strength,speed,at,drive.target[0]);
+                const float response=dotYZX(child[2],Answer(k,child[2]));
                 // Reference compares k > floor; negative roundoff produces zero.
                 if (response>p.hingeResponseFloor)
                     torque=Scale(child[2],std::clamp(acceleration/response,-swingBudget,swingBudget));
             }
             else
             {
-                const auto swing=DecomposeSwing(parent,child,p.swingSingularFloor);
-                const Vector at=swing.Angles(),speed=swing.Speeds(spin);
+                auto swing=DecomposeSwing(parent,child,p.swingSingularFloor);
+                swing.cs=dotZYX(swing.s,parent[1]); swing.sn=-dotYZX(swing.s,parent[0]);
+                const Vector at=swing.Angles();
+                const float q=speedZYX(swing.across)/swing.k,ls=speedZYX(swing.s);
+                const Vector speed{std::fma(ls,swing.cs,q*swing.sn),
+                    std::fma(ls,swing.sn,-q*swing.cs),speedZYX(swing.bis)*swing.k};
                 Vector acceleration{};
                 for (int c=0;c<3;++c)
                 {
@@ -695,7 +714,7 @@ public:
                         if (error>pi) error-=tau; else if (error< -pi) error+=tau;
                     }
                     // Keep original target in the crossing test even for wrapped error.
-                    acceleration[c]=CheckedFloat(double(error)*drive.strength-double(speed[c])*drive.damping);
+                    acceleration[c]=error*drive.strength+(0.f-speed[c])*drive.damping;
                     acceleration[c]=held(acceleration[c],speed[c],at[c],drive.target[c]);
                 }
                 Response columns{Answer(k,basis[0]),Answer(k,basis[1]),Answer(k,basis[2])};

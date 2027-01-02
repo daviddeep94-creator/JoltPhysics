@@ -364,6 +364,8 @@ void BodyInterface::SetObjectLayer(const BodyID &inBodyID, ObjectLayer inLayer)
 		// Check if layer actually changed, updating the broadphase is rather expensive
 		if (body.GetObjectLayer() != inLayer)
 		{
+			// Retire held history even if the layer is changed back before the next step.
+			body.InvalidateHeldGeometryInternal();
 			// Update the layer on the body
 			mBodyManager->SetBodyObjectLayerInternal(body, inLayer);
 
@@ -394,6 +396,8 @@ void BodyInterface::SetPositionAndRotation(const BodyID &inBodyID, RVec3Arg inPo
 		Body &body = lock.GetBody();
 
 		// Update the position
+		if (body.GetPosition() != inPosition || body.GetRotation() != inRotation)
+			body.InvalidateHeldGeometryInternal();
 		body.SetPositionAndRotationInternal(inPosition, inRotation);
 
 		// Notify broadphase of change
@@ -421,6 +425,7 @@ void BodyInterface::SetPositionAndRotationWhenChanged(const BodyID &inBodyID, RV
 			|| !body.GetRotation().IsClose(inRotation))
 		{
 			// Update the position
+			body.InvalidateHeldGeometryInternal();
 			body.SetPositionAndRotationInternal(inPosition, inRotation);
 
 			// Notify broadphase of change
@@ -461,6 +466,7 @@ void BodyInterface::SetPosition(const BodyID &inBodyID, RVec3Arg inPosition, EAc
 		Body &body = lock.GetBody();
 
 		// Update the position
+		if (body.GetPosition() != inPosition) body.InvalidateHeldGeometryInternal();
 		body.SetPositionAndRotationInternal(inPosition, body.GetRotation());
 
 		// Notify broadphase of change
@@ -502,6 +508,7 @@ void BodyInterface::SetRotation(const BodyID &inBodyID, QuatArg inRotation, EAct
 		Body &body = lock.GetBody();
 
 		// Update the position
+		if (body.GetRotation() != inRotation) body.InvalidateHeldGeometryInternal();
 		body.SetPositionAndRotationInternal(body.GetPosition(), inRotation);
 
 		// Notify broadphase of change
@@ -834,6 +841,8 @@ void BodyInterface::SetPositionRotationAndVelocity(const BodyID &inBodyID, RVec3
 		Body &body = lock.GetBody();
 
 		// Update the position
+		if (body.GetPosition() != inPosition || body.GetRotation() != inRotation)
+			body.InvalidateHeldGeometryInternal();
 		body.SetPositionAndRotationInternal(inPosition, inRotation);
 
 		// Notify broadphase of change

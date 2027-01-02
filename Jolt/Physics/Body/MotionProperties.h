@@ -16,6 +16,7 @@
 JPH_NAMESPACE_BEGIN
 
 class StateRecorder;
+class MuscleTreeConstraint;
 
 /// Enum that determines if an object can go to sleep
 enum class ECanSleep
@@ -222,8 +223,9 @@ public:
 
     // Transient Update ownership: articulation supplies gravity, application
     // loads, bias, drag and final caps; native integration must skip them.
-    bool                    HasArticulatedVelocityOwner() const { return mArticulatedVelocityOwner; }
-    void                    SetArticulatedVelocityOwner(bool value) { mArticulatedVelocityOwner=value; }
+    bool                    HasArticulatedVelocityOwner() const { return mArticulatedVelocityOwner!=nullptr; }
+    MuscleTreeConstraint *  GetArticulatedVelocityOwner() const { return mArticulatedVelocityOwner; }
+    void                    SetArticulatedVelocityOwner(MuscleTreeConstraint *value) { mArticulatedVelocityOwner=value; }
     // Non-owning, Update-local references into the tree's stable before buffer.
     // A published pose is independent of velocity ownership (late joins have none).
     bool                    HasArticulatedPose() const { return mArticulatedStartPosition!=nullptr; }
@@ -293,7 +295,7 @@ private:
 
 	// 1 byte aligned
 	EMotionQuality			mMotionQuality;													///< Motion quality, or how well it detects collisions when it has a high velocity
-    bool                    mArticulatedVelocityOwner = false;
+    MuscleTreeConstraint *  mArticulatedVelocityOwner = nullptr;
 	bool					mAllowSleeping;													///< If this body can go to sleep
 	EAllowedDOFs			mAllowedDOFs = EAllowedDOFs::All;								///< Allowed degrees of freedom for this body
 	uint8					mNumVelocityStepsOverride = 0;									///< Used only when this body is dynamic and colliding. Override for the number of solver velocity iterations to run, 0 means use the default in PhysicsSettings::mNumVelocitySteps. The number of iterations to use is the max of all contacts and constraints in the island.

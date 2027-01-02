@@ -74,7 +74,7 @@ public:
 	/// These sensors will only detect collisions with active Dynamic or Kinematic bodies. As soon as a body go to sleep, the contact point with the sensor will be lost.
 	/// If you make a sensor Dynamic or Kinematic and activate them, the sensor will be able to detect collisions with sleeping bodies too. An active sensor will never go to sleep automatically.
 	/// When you make a Dynamic or Kinematic sensor, make sure it is in an ObjectLayer that does not collide with Static bodies or other sensors to avoid extra overhead in the broad phase.
-	inline void				SetIsSensor(bool inIsSensor)									{ JPH_ASSERT(IsRigidBody()); if (inIsSensor) mFlags.fetch_or(uint8(EFlags::IsSensor), memory_order_relaxed); else mFlags.fetch_and(uint8(~uint8(EFlags::IsSensor)), memory_order_relaxed); }
+	inline void				SetIsSensor(bool inIsSensor)									{ JPH_ASSERT(IsRigidBody()); if (IsSensor() != inIsSensor) InvalidateHeldGeometryInternal(); if (inIsSensor) mFlags.fetch_or(uint8(EFlags::IsSensor), memory_order_relaxed); else mFlags.fetch_and(uint8(~uint8(EFlags::IsSensor)), memory_order_relaxed); }
 
 	/// Check if this body is a sensor.
 	inline bool				IsSensor() const												{ return (mFlags.load(memory_order_relaxed) & uint8(EFlags::IsSensor)) != 0; }
@@ -129,7 +129,7 @@ public:
 	/// Collision group and sub-group ID, determines which other objects it collides with
 	const CollisionGroup &	GetCollisionGroup() const										{ return mCollisionGroup; }
 	CollisionGroup &		GetCollisionGroup()												{ return mCollisionGroup; }
-	void					SetCollisionGroup(const CollisionGroup &inGroup)				{ mCollisionGroup = inGroup; }
+	void					SetCollisionGroup(const CollisionGroup &inGroup)				{ if (mCollisionGroup.GetGroupFilter() != inGroup.GetGroupFilter() || mCollisionGroup.GetGroupID() != inGroup.GetGroupID() || mCollisionGroup.GetSubGroupID() != inGroup.GetSubGroupID()) InvalidateHeldGeometryInternal(); mCollisionGroup = inGroup; }
 
 	/// If this body can go to sleep. Note that disabling sleeping on a sleeping object will not wake it up.
 	bool					GetAllowSleeping() const										{ return mMotionProperties->mAllowSleeping; }
@@ -261,6 +261,10 @@ public:
 	/// Check if this body has been changed in such a way that the collision cache should be considered invalid for any body interacting with this body
 	inline bool				IsCollisionCacheInvalid() const									{ return (mFlags.load(memory_order_relaxed) & uint8(EFlags::InvalidateContactCache)) != 0; }
 
+	/// Application edits retire held witnesses without changing native contact-cache policy.
+	uint64					GetHeldGeometryRevision() const { return mHeldGeometryRevision.load(memory_order_relaxed); }
+	void					InvalidateHeldGeometryInternal() { mHeldGeometryRevision.fetch_add(1, memory_order_relaxed); }
+
 	/// Get the shape of this body
 	inline const Shape *	GetShape() const												{ return mShape; }
 
@@ -347,10 +351,10 @@ public:
 	inline void				SubRotationStep(Vec3Arg inAngularVelocityTimesDeltaTime);
 
 	/// Flag if body is in the broadphase (should only be called by the BroadPhase)
-	inline void				SetInBroadPhaseInternal(bool inInBroadPhase)					{ if (inInBroadPhase) mFlags.fetch_or(uint8(EFlags::IsInBroadPhase), memory_order_relaxed); else mFlags.fetch_and(uint8(~uint8(EFlags::IsInBroadPhase)), memory_order_relaxed); }
+	inline void				SetInBroadPhaseInternal(bool inInBroadPhase)					{ if (IsInBroadPhase() != inInBroadPhase) InvalidateHeldGeometryInternal(); if (inInBroadPhase) mFlags.fetch_or(uint8(EFlags::IsInBroadPhase), memory_order_relaxed); else mFlags.fetch_and(uint8(~uint8(EFlags::IsInBroadPhase)), memory_order_relaxed); }
 
 	/// Invalidate the contact cache (should only be called by the BodyManager), will be reset the next simulation step. Returns true if the contact cache was still valid.
-	inline bool				InvalidateContactCacheInternal()								{ return (mFlags.fetch_or(uint8(EFlags::InvalidateContactCache), memory_order_relaxed) & uint8(EFlags::InvalidateContactCache)) == 0; }
+	inline bool				InvalidateContactCacheInternal()								{ InvalidateHeldGeometryInternal(); return (mFlags.fetch_or(uint8(EFlags::InvalidateContactCache), memory_order_relaxed) & uint8(EFlags::InvalidateContactCache)) == 0; }
 
 	/// Reset the collision cache invalid flag (should only be called by the BodyManager).
 	inline void				ValidateContactCacheInternal()									{ JPH_IF_ENABLE_ASSERTS(uint8 old_val = ) mFlags.fetch_and(uint8(~uint8(EFlags::InvalidateContactCache)), memory_order_relaxed); JPH_ASSERT((old_val & uint8(EFlags::InvalidateContactCache)) != 0); }
@@ -445,7 +449,8 @@ private:
 	EMotionType				mMotionType;													///< Type of motion (static, dynamic or kinematic)
 	atomic<uint8>			mFlags = 0;														///< See EFlags for possible flags
 
-	// 122 bytes up to here (64-bit mode, single precision, 16-bit ObjectLayer)
+	// Uses existing tail padding; preserve the native Body layout/size.
+	atomic<uint32>			mHeldGeometryRevision { 0 };
 };
 
 static_assert(sizeof(void *) != 8 || JPH_RVECTOR_ALIGNMENT < 16 || sizeof(Body) == JPH_IF_SINGLE_PRECISION_ELSE(128, 160), "Body size is incorrect");

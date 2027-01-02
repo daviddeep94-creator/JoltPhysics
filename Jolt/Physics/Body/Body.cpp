@@ -124,6 +124,8 @@ void Body::SetPositionAndRotationInternal(RVec3Arg inPosition, QuatArg inRotatio
 
 void Body::UpdateCenterOfMassInternal(Vec3Arg inPreviousCenterOfMass, bool inUpdateMassProperties)
 {
+	// Shape notifications also invalidate history while removed from broadphase.
+	InvalidateHeldGeometryInternal();
 	// Update center of mass position so the world position for this body stays the same
 	mPosition += mRotation * (mShape->GetCenterOfMass() - inPreviousCenterOfMass);
 

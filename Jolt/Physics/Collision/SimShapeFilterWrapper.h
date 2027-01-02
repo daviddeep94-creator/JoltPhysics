@@ -6,6 +6,7 @@
 
 #include <Jolt/Physics/Collision/SimShapeFilter.h>
 #include <Jolt/Physics/Body/Body.h>
+#include <Jolt/Physics/Constraints/MuscleTreeConstraint.h>
 
 JPH_NAMESPACE_BEGIN
 
@@ -26,13 +27,19 @@ public:
 	/// Forward to the simulation shape filter
 	virtual bool			ShouldCollide(const Shape *inShape1, const SubShapeID &inSubShapeIDOfShape1, const Shape *inShape2, const SubShapeID &inSubShapeIDOfShape2) const override
 	{
-		return mFilter->ShouldCollide(*mBody1, inShape1, inSubShapeIDOfShape1, *mBody2, inShape2, inSubShapeIDOfShape2);
+		const bool accepted = mFilter->ShouldCollide(*mBody1, inShape1, inSubShapeIDOfShape1, *mBody2, inShape2, inSubShapeIDOfShape2);
+		if (!accepted)
+			MuscleTreeConstraint::RecordShapeFilterRejection(*mBody1, inShape1, inSubShapeIDOfShape1, *mBody2, inShape2, inSubShapeIDOfShape2);
+		return accepted;
 	}
 
 	/// Forward to the simulation shape filter
 	virtual bool			ShouldCollide(const Shape *inShape2, const SubShapeID &inSubShapeIDOfShape2) const override
 	{
-		return mFilter->ShouldCollide(*mBody1, mBody1->GetShape(), SubShapeID(), *mBody2, inShape2, inSubShapeIDOfShape2);
+		const bool accepted = mFilter->ShouldCollide(*mBody1, mBody1->GetShape(), SubShapeID(), *mBody2, inShape2, inSubShapeIDOfShape2);
+		if (!accepted)
+			MuscleTreeConstraint::RecordShapeFilterRejection(*mBody1, mBody1->GetShape(), SubShapeID(), *mBody2, inShape2, inSubShapeIDOfShape2);
+		return accepted;
 	}
 
 	/// Set the body we're colliding against

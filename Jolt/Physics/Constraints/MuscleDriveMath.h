@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -98,8 +100,9 @@ inline float CouplingBlend(float strength, float damping, float muscleStiffness,
     RequireFinite(dt);
     if (dt <= 0.0f)
         throw std::invalid_argument("Muscle timestep must be positive");
-    const double x = (double(damping) * dampingWeight + strength) * muscleStiffness * dt * 0.5;
-    return CheckedFloat(std::clamp(std::max(double(minimumRate) * dt, x / (x + 1.0)), 0.0, 1.0));
+    const float x = std::fma(damping,dampingWeight,strength) * muscleStiffness * dt * .5f;
+    RequireFinite(x);
+    return std::clamp(std::max(minimumRate * dt, x / (x + 1.f)), 0.f, 1.f);
 }
 
 // Ordinary (non-Rdr2-Lazy) branch: suppress an acceleration that crosses target.
@@ -113,9 +116,10 @@ inline float HeldAcceleration(float strength, float damping, float at, float tar
     for (float v : {at, target, speed, dt}) RequireFinite(v);
     if (dt <= 0.0f)
         throw std::invalid_argument("Muscle timestep must be positive");
-    const float acc = CheckedFloat((double(target) - at) * strength - double(speed) * damping);
-    const double next = (double(acc) * dt + speed) * dt + at;
-    if (std::abs(acc) > crossingThreshold && (next - target) * (double(at) - target) < 0.0)
+    const float acc = (target - at) * strength + (0.f - speed) * damping;
+    RequireFinite(acc);
+    const float next = std::fma(std::fma(acc, dt, speed), dt, at);
+    if (std::abs(acc) > crossingThreshold && !((next - target) * (at - target) >= 0.f))
         return 0.0f;
     return acc;
 }
@@ -131,7 +135,9 @@ inline float TorqueBudget(float base, float blend, float denominatorFloor,
     RequireFinite(denominatorFloor);
     if (blend < 0.0f || blend > 1.0f || denominatorFloor <= 0.0f)
         throw std::invalid_argument("Invalid muscle budget configuration");
-    return CheckedFloat(std::min(double(cap), double(base) / std::max(1.0 - double(blend), double(denominatorFloor))));
+    const float result=std::min(cap,base/std::max(1.f-blend,denominatorFloor));
+    RequireFinite(result);
+    return result;
 }
 
 inline float HingeTorque(float acceleration, float axisResponse, float budget, float responseFloor)
@@ -187,10 +193,38 @@ inline bool SolveResponse(const Response &columns, const Vector &acceleration,
     outTorque = result;
     return true;
 }
+// Fixed reference estimate.rs::vrefp, including signed zero/subnormal handling.
+inline float ReferenceReciprocalEstimate(float x)
+{
+    static constexpr uint32_t table[32][2] = {
+        {0x7FF800,0x3E1},{0x783800,0x3A7},{0x70EA00,0x371},{0x6A0800,0x340},
+        {0x638800,0x313},{0x5D6200,0x2EA},{0x579000,0x2C4},{0x520800,0x2A0},
+        {0x4CC800,0x27F},{0x47CA00,0x261},{0x430800,0x245},{0x3E8000,0x22A},
+        {0x3A2C00,0x212},{0x360800,0x1FB},{0x321400,0x1E5},{0x2E4A00,0x1D1},
+        {0x2AA800,0x1BE},{0x272C00,0x1AC},{0x23D600,0x19B},{0x209E00,0x18B},
+        {0x1D8800,0x17C},{0x1A9000,0x16E},{0x17AE00,0x15B},{0x14F800,0x15B},
+        {0x124400,0x143},{0x0FBE00,0x143},{0x0D3800,0x12D},{0x0ADE00,0x12D},
+        {0x088400,0x11A},{0x065000,0x11A},{0x041C00,0x108},{0x020C00,0x106}
+    };
+    uint32_t bits;
+    std::memcpy(&bits,&x,sizeof(bits));
+    const uint32_t sign=bits&0x80000000u, exponent=(bits>>23)&0xffu;
+    const uint32_t mantissa=bits&0x7fffffu;
+    uint32_t result;
+    if (exponent==0xffu) result=mantissa ? bits|0x400000u:sign;
+    else if (exponent==0) result=sign|0x7f800000u;
+    else if (exponent>=253) result=sign;
+    else
+    {
+        const auto &entry=table[mantissa>>18];
+        result=sign|((253-exponent)<<23)|(entry[0]-entry[1]*((mantissa>>9)&0x1ffu));
+    }
+    float value;
+    std::memcpy(&value,&result,sizeof(value));
+    return value;
+}
 // Reference branch structure for a column-organized response. Thresholds are
 // explicit inputs (slots 251 / 575); no guessed runtime constants are embedded.
-// Uses ordinary reciprocal, NOT the reference platform reciprocal estimate.
-// Consequently this is branch-aligned arithmetic, not a bit-exact port.
 enum class ResponseRank { Zero, One, Two, Three };
 
 inline ResponseRank SolveRankedResponse(const Response &a, const Vector &b,
@@ -224,7 +258,11 @@ inline ResponseRank SolveRankedResponse(const Response &a, const Vector &b,
     const auto dot = [](const Vector &u, const Vector &v) {
         return std::fma(u[0], v[0], std::fma(u[1], v[1], u[2] * v[2]));
     };
-    const Response cof = {cross(a[1], a[2]), cross(a[2], a[0]), cross(a[0], a[1])};
+    const Vector c2 = {
+        std::fma(-a[0][1],a[2][2],a[0][2]*a[2][1]),
+        std::fma(a[0][0],a[2][2],-a[0][2]*a[2][0]),
+        std::fma(-a[0][0],a[2][1],a[0][1]*a[2][0])};
+    const Response cof = {cross(a[1], a[2]), c2, cross(a[0], a[1])};
     Vector rowmax = {};
     float top = 0.0f;
     for (int r = 0; r < 3; ++r)
@@ -242,9 +280,16 @@ inline ResponseRank SolveRankedResponse(const Response &a, const Vector &b,
     if (std::abs(det) > threshold && rowmax[(row + 1) % 3] > tol2
         && rowmax[(row + 2) % 3] > tol2)
     {
-        float reciprocal = 1.0f / det;
+        float reciprocal = ReferenceReciprocalEstimate(det);
         reciprocal = std::fma(reciprocal, std::fma(-reciprocal, det, 1.0f), reciprocal);
-        for (int i = 0; i < 3; ++i) result[i] = dot(cof[i], b) * reciprocal;
+        for (int i = 0; i < 3; ++i)
+        {
+            const Vector &c=cof[i];
+            const float projected=static_cast<float>(
+                (double(c[0])*double(b[0])+double(c[2])*double(b[2]))
+                +double(c[1])*double(b[1]));
+            result[i] = projected * reciprocal;
+        }
         rank = ResponseRank::Three;
     }
     else if (top > tol2)
@@ -265,7 +310,10 @@ inline ResponseRank SolveRankedResponse(const Response &a, const Vector &b,
         result[q] = -std::fma(a[p][k], projected[j], -a[p][j] * projected[k]) * inverseMinor;
         const Vector cj = {a[0][j], a[1][j], a[2][j]};
         const Vector ck = {a[0][k], a[1][k], a[2][k]};
-        const Vector nullAxis = cross(cj, ck);
+        const Vector nullAxis = {
+            -std::fma(ck[1],cj[2],-ck[2]*cj[1]),
+            -std::fma(ck[2],cj[0],-ck[0]*cj[2]),
+            -std::fma(ck[0],cj[1],-ck[1]*cj[0])};
         const float nullScale = dot(result, nullAxis) / dot(nullAxis, nullAxis);
         for (int i = 0; i < 3; ++i)
             result[i] = -std::fma(nullAxis[i], nullScale, -result[i]);
@@ -344,10 +392,13 @@ struct SwingCoordinates
     Vector LimitTorque(const Vector &torque, float swingBudget, float twistBudget) const
     {
         RequireNonNegative(swingBudget); RequireNonNegative(twistBudget);
-        const float ts = Dot(torque, s), ta = Dot(torque, across);
+        const auto project=[&](const Vector &axis) {
+            return std::fma(torque[0],axis[0],std::fma(torque[2],axis[2],torque[1]*axis[1]));
+        };
+        const float ts = project(s), ta = project(across);
         const float t0 = std::clamp(std::fma(ts, cs, ta * sn), -swingBudget, swingBudget);
         const float t1 = std::clamp(std::fma(ts, sn, -ta * cs), -swingBudget, swingBudget);
-        const float t2 = std::clamp(Dot(torque, bis), -twistBudget, twistBudget);
+        const float t2 = std::clamp(project(bis), -twistBudget, twistBudget);
         return MulAdd(bis, t2, MulAdd(across, std::fma(t0, sn, -t1 * cs), Scale(s, std::fma(t0, cs, t1 * sn))));
     }
 };
